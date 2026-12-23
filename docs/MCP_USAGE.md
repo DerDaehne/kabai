@@ -62,6 +62,10 @@ MCP tools (`kabai_create_project`, `kabai_create_board_status`,
 | `KABAI_AGENT_NAME` | *(unset)* | Agent identity for `kabai_assign_ticket` — used as the default assignee |
 | `KABAI_AGENT_MODEL` | *(unset)* | Model identifier — written to the ticket's `model` field on assignment |
 
+All values are taken literally: no quoting or escaping, and no extra
+connection options inside `KABAI_DB_NAME`. Use the standard PostgreSQL
+variables for those, for example `PGSSLMODE=require`.
+
 **Set `KABAI_AGENT_NAME` and `KABAI_AGENT_MODEL`.** Without them,
 `kabai_assign_ticket` fails unless the agent passes an explicit `assignee`
 parameter on every call. Use one name per agent/client installation

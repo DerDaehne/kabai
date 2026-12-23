@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A lost database connection must never look like an empty board (#2362).
+"""A lost database connection must never look like an empty board.
 
 Usage: tests/dead_connection.py <kabai binary>
 Needs initdb, pg_ctl and psql on PATH (nix develop). Runs a throwaway
