@@ -78,6 +78,24 @@ def refused_move_names_targets_and_path(server, database, project, ids):
     assert text.endswith(f"Shortest path: {label['answered']} -> {label['done']}"), text
 
 
+def long_paths_and_names_stay_complete(server, database, project, ids):
+    long_board = ok(server, "kabai_create_project", slug="long", name="Long")["id"]
+    database.sql(f"DELETE FROM status_transitions WHERE project_id = {long_board}")
+    database.sql(f"DELETE FROM board_statuses WHERE project_id = {long_board}")
+    names = [f"{'ü' * 45}{number:02}" for number in range(20)]
+    columns = [int(database.sql(
+        "INSERT INTO board_statuses (project_id, name, display_name, position)"
+        f" VALUES ({long_board}, '{name}', 'c', {position}) RETURNING id"))
+        for position, name in enumerate(names)]
+    for source, target in zip(columns, columns[1:]):
+        database.sql("INSERT INTO status_transitions (project_id, from_status_id, to_status_id)"
+                     f" VALUES ({long_board}, {source}, {target}), ({long_board}, {target}, {source})")
+    ticket = new_ticket(server, long_board, columns[0])
+    text = refused(server, "kabai_move_ticket", ticket_id=ticket, new_status_id=columns[-1])
+    path = " -> ".join(f"{name} ({column})" for name, column in zip(names[1:], columns[1:]))
+    assert text.endswith(f"Shortest path: {path}"), text
+
+
 def reopened_task_blocks_done_and_logs_the_reason(server, database, project, ids):
     ticket = new_ticket(server, project, ids["review"])
     task = ok(server, "kabai_add_task", ticket_id=ticket, title="proof")["id"]
@@ -123,7 +141,8 @@ def main():
             database.create()
             server = Server(str(Path(sys.argv[1]).resolve()), database)
             project, ids = make_board(server, database)
-            for check in (refused_move_names_targets_and_path, reopened_task_blocks_done_and_logs_the_reason,
+            for check in (refused_move_names_targets_and_path, long_paths_and_names_stay_complete,
+                          reopened_task_blocks_done_and_logs_the_reason,
                           comments_limit_zero_returns_none):
                 try:
                     check(server, database, project, ids)

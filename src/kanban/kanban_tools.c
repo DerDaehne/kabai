@@ -1020,10 +1020,10 @@ static cJSON *tool_get_ticket_detailed(McpContext *ctx, cJSON *id, cJSON *params
     return mcp_tool_ok(id, r);
 }
 
-/* Says where a refused move may go instead. The path never leads through human_intervention:
- * that column is for questions to a human, not a way around the workflow. */
-static const char *refused_move_msg(DatabaseConnection *db, char *buf, size_t size, int ticket_id,
-                                    int target_id) {
+/* Says where a refused move may go instead; the caller frees it, NULL if it cannot be told. The
+ * path never leads through human_intervention: that column is for questions to a human, not a way
+ * around the workflow. */
+static char *refused_move_msg(DatabaseConnection *db, int ticket_id, int target_id) {
     char ticket[32], target[32];
     snprintf(ticket, sizeof(ticket), "%d", ticket_id);
     snprintf(target, sizeof(target), "%d", target_id);
@@ -1032,7 +1032,7 @@ static const char *refused_move_msg(DatabaseConnection *db, char *buf, size_t si
         "WITH RECURSIVE col AS ("
         "  SELECT b.id, b.position, b.special_type, b.name || ' (' || b.id || ')' AS label,"
         "         b.id = t.status_id AS is_source"
-        "    FROM tickets t JOIN board_statuses b ON b.project_id = t.project_id WHERE t.id = $1"
+        "    FROM tickets t JOIN board_statuses b ON b.project_id = t.project_id WHERE t.id = $1::int"
         "), edge AS ("
         "  SELECT a.id AS src, b.id AS dst, b.label, b.position, b.special_type"
         "    FROM col a JOIN col b ON a.id <> b.id"
@@ -1040,36 +1040,40 @@ static const char *refused_move_msg(DatabaseConnection *db, char *buf, size_t si
         "      OR a.special_type IS NOT DISTINCT FROM 'human_answered'"
         "      OR EXISTS (SELECT 1 FROM status_transitions s"
         "                  WHERE s.from_status_id = a.id AND s.to_status_id = b.id)"
-        "), path AS ("
-        "  SELECT id AS last, ARRAY[id] AS ids, ARRAY[]::text[] AS labels FROM col WHERE is_source"
-        "  UNION ALL"
-        "  SELECT e.dst, p.ids || e.dst, p.labels || e.label"
-        "    FROM path p JOIN edge e ON e.src = p.last"
+        "), walk AS ("
+        "  SELECT id, 0 AS steps FROM col WHERE is_source"
+        "  UNION"
+        "  SELECT e.dst, w.steps + 1 FROM walk w JOIN edge e ON e.src = w.id"
         "   WHERE e.special_type IS DISTINCT FROM 'human_intervention'"
-        "     AND e.dst <> ALL (p.ids) AND p.last <> $2 AND cardinality(p.ids) <= 4"
-        ") SELECT (SELECT label FROM col WHERE is_source),"
-        "         (SELECT label FROM col WHERE id = $2),"
-        "         (SELECT string_agg(e.label, ', ' ORDER BY e.position)"
-        "            FROM edge e JOIN col c ON c.id = e.src AND c.is_source),"
-        "         (SELECT array_to_string(labels, ' -> ') FROM path WHERE last = $2"
-        "           ORDER BY cardinality(ids), ids LIMIT 1)",
+        "     AND w.steps < (SELECT count(*) FROM col)"
+        "), nearest AS ("
+        "  SELECT id, min(steps) AS steps FROM walk GROUP BY id"
+        "), path AS ("
+        "  SELECT n.id, n.steps, c.label AS labels FROM nearest n JOIN col c USING (id)"
+        "   WHERE n.id = $2::int AND n.steps > 0"
+        "  UNION ALL"
+        "  SELECT before.id, before.steps, before.label || ' -> ' || p.labels"
+        "    FROM path p CROSS JOIN LATERAL ("
+        "      SELECT n.id, n.steps, c.label"
+        "        FROM nearest n JOIN col c USING (id) JOIN edge e ON e.src = n.id AND e.dst = p.id"
+        "       WHERE n.steps = p.steps - 1 ORDER BY c.position LIMIT 1) before"
+        "   WHERE p.steps > 1"
+        ") SELECT 'Invalid ticket transition: '"
+        "      || coalesce(source.label || ' -> ' || target.label || ' is not allowed',"
+        "                  'status ' || $2 || ' is not a column of this ticket''s project')"
+        "      || '. Allowed from ' || source.label || ': '"
+        "      || coalesce((SELECT string_agg(label, ', ' ORDER BY position)"
+        "                     FROM edge WHERE src = source.id), 'none')"
+        "      || coalesce('. Shortest path: ' || (SELECT labels FROM path WHERE steps = 1), '')"
+        "    FROM col source LEFT JOIN col target ON target.id = $2::int WHERE source.is_source",
         2, NULL, qp, NULL, NULL, 0);
-
-    if (!res || PQresultStatus(res) != PGRES_TUPLES_OK || PQgetisnull(res, 0, 0)) {
-        snprintf(buf, size, "Invalid ticket transition: see kabai_list_status_transitions");
-    } else if (PQgetisnull(res, 0, 1)) {
-        snprintf(buf, size, "Invalid ticket transition: status %d is not a column of this ticket's "
-                 "project. Allowed from %s: %s", target_id, PQgetvalue(res, 0, 0), PQgetvalue(res, 0, 2));
-    } else {
-        bool has_path = !PQgetisnull(res, 0, 3);
-        snprintf(buf, size, "Invalid ticket transition: %s -> %s is not allowed. Allowed from %s: %s%s%s",
-                 PQgetvalue(res, 0, 0), PQgetvalue(res, 0, 1), PQgetvalue(res, 0, 0),
-                 PQgetisnull(res, 0, 2) ? "none" : PQgetvalue(res, 0, 2),
-                 has_path ? ". Shortest path: " : "", has_path ? PQgetvalue(res, 0, 3) : "");
-    }
+    char *msg = res && PQresultStatus(res) == PGRES_TUPLES_OK && PQntuples(res) == 1
+        ? strdup(PQgetvalue(res, 0, 0)) : NULL;
     if (res) PQclear(res);
-    return buf;
+    return msg;
 }
+
+#define REFUSED_MOVE_FALLBACK "Invalid ticket transition: see kabai_list_status_transitions"
 
 /* The trigger rejects moves outside the graph; a foreign human_intervention column passes it and
  * fails on the foreign key instead. */
@@ -1092,10 +1096,11 @@ static cJSON *tool_move_ticket(McpContext *ctx, cJSON *id, cJSON *params) {
         const char *raw = PQerrorMessage(ctx->db->conn);
         if (raw && strstr(raw, "is archived and read-only"))
             return mcp_tool_err(id, ctx->db->last_primary[0] ? ctx->db->last_primary : "Project is archived and read-only");
-        if (is_refused_transition(raw))
-{
-            char buf[1200];
-            return mcp_tool_err(id, refused_move_msg(ctx->db, buf, sizeof(buf), ticket_id, new_status_id));
+        if (is_refused_transition(raw)) {
+            char *msg = refused_move_msg(ctx->db, ticket_id, new_status_id);
+            cJSON *err = mcp_tool_err(id, msg ? msg : REFUSED_MOVE_FALLBACK);
+            free(msg);
+            return err;
         }
         if (raw && strstr(raw, "Akzeptanzkriterium"))
             return mcp_tool_err(id, "Cannot close ticket: open acceptance criteria remain");
@@ -1150,9 +1155,9 @@ static cJSON *tool_move_tickets(McpContext *ctx, cJSON *id, cJSON *params) {
             if (raw && strstr(raw, "is archived and read-only"))
                 cJSON_AddStringToObject(entry, "error", "Project is archived and read-only");
             else if (is_refused_transition(raw)) {
-                char buf[1200];
-                cJSON_AddStringToObject(entry, "error",
-                    refused_move_msg(ctx->db, buf, sizeof(buf), ticket_id, new_status_id));
+                char *msg = refused_move_msg(ctx->db, ticket_id, new_status_id);
+                cJSON_AddStringToObject(entry, "error", msg ? msg : REFUSED_MOVE_FALLBACK);
+                free(msg);
             } else if (raw && strstr(raw, "Akzeptanzkriterium"))
                 cJSON_AddStringToObject(entry, "error", "Open acceptance criteria remain");
             else if (raw && strstr(raw, "Epic documentation duty"))
