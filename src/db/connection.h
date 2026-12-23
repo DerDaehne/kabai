@@ -1,6 +1,7 @@
 #ifndef DB_CONNECTION_H
 #define DB_CONNECTION_H
 
+#include <stdbool.h>
 #include <libpq-fe.h>
 
 /**
@@ -16,6 +17,12 @@ typedef struct {
     char last_sqlstate[6];
     char last_constraint[64];
     char last_primary[512];
+    /* First failed statement of the running tool call, whether or not the
+     * handler looked at it; filled by a libpq event for every result. */
+    bool query_failed;
+    bool wrote;
+    char failed_sqlstate[6];
+    char failed_primary[512];
 } DatabaseConnection;
 
 /**
@@ -47,6 +54,9 @@ void db_disconnect(DatabaseConnection *db);
  * @return 1 if the connection is usable
  */
 int db_ensure_connected(DatabaseConnection *db);
+
+/** @brief Forget the recorded failure: at the start of a call, or once a handler has reported it */
+void db_clear_failure(DatabaseConnection *db);
 
 /**
  * @brief Reset the captured error details (call before a query whose

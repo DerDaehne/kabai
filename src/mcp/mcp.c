@@ -64,6 +64,53 @@ static McpToolEntry *registry_find(McpRegistry *r, const char *name) {
     return NULL;
 }
 
+bool mcp_is_tool_error(const cJSON *resp) {
+    const cJSON *result = cJSON_GetObjectItemCaseSensitive(resp, "result");
+    return cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(result, "isError"));
+}
+
+/* Raised by a trigger, a constraint or a bad value. */
+static bool is_refusal(const char *state) {
+    return strcmp(state, "P0001") == 0 || strncmp(state, "22", 2) == 0 ||
+           strncmp(state, "23", 2) == 0;
+}
+
+/* A refusal the handler already answers with an error keeps that wording;
+ * anything else would pass for success, "[]" or "not found". */
+static bool hides_failed_query(const DatabaseConnection *db, const cJSON *resp) {
+    if (!db->query_failed) return false;
+    if (!is_refusal(db->failed_sqlstate) || !mcp_is_tool_error(resp)) return true;
+    const cJSON *result = cJSON_GetObjectItemCaseSensitive(resp, "result");
+    const cJSON *content = cJSON_GetObjectItemCaseSensitive(result, "content");
+    const cJSON *text = cJSON_GetObjectItemCaseSensitive(cJSON_GetArrayItem(content, 0), "text");
+    return cJSON_IsString(text) && strstr(text->valuestring, "not found") != NULL;
+}
+
+static const char *way_out(const char *state) {
+    if (is_refusal(state))
+        return "The database refused the input: change it before retrying";
+    if (strcmp(state, "42501") == 0)
+        return "A human must check the privileges of the database user";
+    if (strncmp(state, "42", 2) == 0)
+        return "A human should check that all migrations are applied";
+    if (strcmp(state, "57014") == 0)
+        return "Probably another session holds a lock: retry later";
+    return "Retry later; if it persists, tell a human";
+}
+
+static cJSON *failed_query_err(const DatabaseConnection *db, cJSON *id) {
+    const char *state = db->failed_sqlstate[0] ? db->failed_sqlstate : "unknown";
+    char msg[900];
+    snprintf(msg, sizeof(msg),
+             "Database query failed (SQLSTATE %s: %s). This is no result: do not read it as "
+             "empty or not found. %s. %s", state, db->failed_primary,
+             db->wrote ? "Part of this call may already have been saved: check with a read "
+                         "before repeating it"
+                       : "Nothing was changed",
+             way_out(state));
+    return mcp_tool_err(id, msg);
+}
+
 cJSON *mcp_registry_dispatch(McpRegistry *r, McpContext *ctx, cJSON *id,
                              const char *name, cJSON *params) {
     McpToolEntry *e = registry_find(r, name);
@@ -74,6 +121,7 @@ cJSON *mcp_registry_dispatch(McpRegistry *r, McpContext *ctx, cJSON *id,
             "Database unreachable: the tool did not run and nothing was changed. "
             "Check that PostgreSQL is running, then retry shortly");
 
+    db_clear_failure(ctx->db);
     cJSON *resp = e->handler(ctx, id, params);
 
     /* Handlers read a failed query as "no rows", so nothing they built on a
@@ -84,6 +132,10 @@ cJSON *mcp_registry_dispatch(McpRegistry *r, McpContext *ctx, cJSON *id,
             "Database connection lost during this call, its result was discarded. "
             "A write may or may not have been applied: check with a read before "
             "repeating it. The next call reconnects");
+    }
+    if (hides_failed_query(ctx->db, resp)) {
+        cJSON_Delete(resp);
+        return failed_query_err(ctx->db, id);
     }
     return resp;
 }

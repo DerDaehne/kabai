@@ -49,6 +49,7 @@ cJSON *jsonrpc_error(cJSON *id, int code, const char *message);
 /* MCP tool results: content blocks with isError flag (JSON-RPC error is
  * reserved for protocol errors). mcp_tool_ok consumes data. */
 cJSON *mcp_tool_ok(cJSON *id, cJSON *data);
+bool mcp_is_tool_error(const cJSON *resp);
 cJSON *mcp_tool_err(cJSON *id, const char *message);
 
 /* Success with an extra image content block appended after the text block

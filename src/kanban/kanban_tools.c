@@ -1169,6 +1169,7 @@ static cJSON *tool_move_tickets(McpContext *ctx, cJSON *id, cJSON *params) {
             failed++;
         }
         cJSON_AddItemToArray(results, entry);
+        db_clear_failure(ctx->db);  /* reported in this entry */
     }
 
     cJSON *r = cJSON_CreateObject();
@@ -1314,11 +1315,6 @@ done:
     return mcp_tool_ok(id, r);
 }
 
-static bool is_tool_error(const cJSON *resp) {
-    const cJSON *result = cJSON_GetObjectItemCaseSensitive(resp, "result");
-    return cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(result, "isError"));
-}
-
 static cJSON *tool_update_ticket(McpContext *ctx, cJSON *id, cJSON *params) {
     int ticket_id;
     if (!param_num(params, "ticket_id", &ticket_id))
@@ -1353,7 +1349,7 @@ static cJSON *tool_update_ticket(McpContext *ctx, cJSON *id, cJSON *params) {
 
     db_clear_error(ctx->db);
     cJSON *resp = update_ticket_fields(ctx, id, params, ticket_id, true);
-    if (is_tool_error(resp)) {
+    if (mcp_is_tool_error(resp)) {
         db_rollback_transaction(ctx->db);
         return resp;
     }
@@ -1632,6 +1628,7 @@ static cJSON *tool_complete_tasks(McpContext *ctx, cJSON *id, cJSON *params) {
             cJSON_AddNumberToObject(f, "task_id", item->valueint);
             cJSON_AddStringToObject(f, "error", ctx->db->last_primary);
             cJSON_AddItemToArray(failed, f);
+            db_clear_failure(ctx->db);  /* reported in this entry */
         } else {
             cJSON_AddItemToArray(not_found, cJSON_CreateNumber(item->valueint));
         }
@@ -1800,7 +1797,11 @@ static cJSON *tool_delete_status_transition(McpContext *ctx, cJSON *id, cJSON *p
         "FROM board_statuses f, board_statuses t "
         "WHERE f.id = $2 AND f.project_id = $1 AND t.id = $3 AND t.project_id = $1",
         3, NULL, gq, NULL, NULL, 0);
-    if (g && PQresultStatus(g) == PGRES_TUPLES_OK && PQntuples(g) > 0) {
+    if (!g || PQresultStatus(g) != PGRES_TUPLES_OK) {
+        if (g) PQclear(g);
+        return mcp_tool_err(id, "Could not check the transition: nothing was deleted, retry");
+    }
+    if (PQntuples(g) > 0) {
         from_is_hi     = PQgetvalue(g, 0, 0)[0] == 't';
         still_implicit = PQgetvalue(g, 0, 1)[0] == 't';
         if (from_is_hi && atoi(PQgetvalue(g, 0, 2)) == 0 && atoi(PQgetvalue(g, 0, 3)) == 1) {
@@ -1812,7 +1813,7 @@ static cJSON *tool_delete_status_transition(McpContext *ctx, cJSON *id, cJSON *p
                 "kabai_create_status_transition, then delete this one");
         }
     }
-    if (g) PQclear(g);
+    PQclear(g);
 
     int n = status_transition_delete(ctx->db, project_id, from_id, to_id);
     if (n < 0)
