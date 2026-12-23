@@ -243,7 +243,7 @@ with a descriptive error message.
 | "Connection refused" | PostgreSQL not running or wrong `KABAI_DB_*` values |
 | "Database unreachable" / "connection lost during this call" | The server reconnects on the next call, no restart needed. After "connection lost", read before repeating a write |
 | "Database query failed (SQLSTATE …)" | The connection is fine, the statement failed: 42501 missing privilege, other 42xxx a migration not applied, 57014 cancelled by `statement_timeout`. It is never reported as an empty list or "not found" |
-| A tool gives up after 60 s | Another session holds a lock; the statement is rolled back. kabai sets `statement_timeout` to 60 s unless the role, the database or `PGOPTIONS` configure one |
+| A tool gives up after 60 s | Another session holds a lock, or the transfer is very slow. kabai sets `statement_timeout` to 60 s unless one is configured (role, database, server or `PGOPTIONS`; `0` means no limit). Behind PgBouncer in transaction mode the setting stays on the shared server connection: configure it for the role there |
 | "Illegal Kanban-Move" | Transition not in the project's workflow graph — read `kabai_list_status_transitions` first |
 | "Open acceptance criteria" | Ticket has incomplete tasks; complete them before moving to `done` |
 | Move to `done` rejected with docs message | Ticket has `docs_required: true` and no linked note — link one via `kabai_docs_link_ticket` |

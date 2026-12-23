@@ -36,12 +36,12 @@ static int on_libpq_event(PGEventId event, void *info, void *db) {
     return 1;
 }
 
-/* A lock must not hold a tool forever; no query here comes near a minute. A
- * limit configured for the role, database or PGOPTIONS stays in charge. */
+/* A lock must not hold a tool forever; no query here comes near a minute. Any
+ * configured value stays in charge, an explicit 0 (no limit) included. */
 static void limit_statement_time(PGconn *conn) {
     PGresult *res = PQexec(conn,
         "SELECT set_config('statement_timeout', '60s', false) "
-        "WHERE current_setting('statement_timeout') = '0'");
+        "FROM pg_settings WHERE name = 'statement_timeout' AND source = 'default'");
     if (PQresultStatus(res) != PGRES_TUPLES_OK)
         fprintf(stderr, "kabai: cannot set statement_timeout: %s", PQerrorMessage(conn));
     PQclear(res);

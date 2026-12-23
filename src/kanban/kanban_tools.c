@@ -1122,6 +1122,12 @@ static cJSON *tool_move_ticket(McpContext *ctx, cJSON *id, cJSON *params) {
     return mcp_tool_ok(id, r);
 }
 
+#define NOT_TRIED "Not tried: an earlier item ran into the time limit, probably because of a lock. Retry later"
+
+static bool timed_out(const DatabaseConnection *db) {
+    return db->query_failed && strcmp(db->failed_sqlstate, "57014") == 0;
+}
+
 static cJSON *tool_move_tickets(McpContext *ctx, cJSON *id, cJSON *params) {
     cJSON *ids_j = cJSON_GetObjectItemCaseSensitive(params, "ticket_ids");
     int new_status_id;
@@ -1136,6 +1142,7 @@ static cJSON *tool_move_tickets(McpContext *ctx, cJSON *id, cJSON *params) {
     int total   = cJSON_GetArraySize(ids_j);
     int success = 0;
     int failed  = 0;
+    bool gave_up = false;
 
     cJSON *results = cJSON_CreateArray();
     for (int i = 0; i < total; i++) {
@@ -1146,13 +1153,20 @@ static cJSON *tool_move_tickets(McpContext *ctx, cJSON *id, cJSON *params) {
         cJSON *entry  = cJSON_CreateObject();
         cJSON_AddNumberToObject(entry, "ticket_id", ticket_id);
 
-        if (ticket_update_status(ctx->db, ticket_id, new_status_id)) {
+        if (gave_up) {
+            cJSON_AddBoolToObject(entry, "success", 0);
+            cJSON_AddStringToObject(entry, "error", NOT_TRIED);
+            failed++;
+        } else if (ticket_update_status(ctx->db, ticket_id, new_status_id)) {
             cJSON_AddBoolToObject(entry, "success", 1);
             success++;
         } else {
             cJSON_AddBoolToObject(entry, "success", 0);
             const char *raw = PQerrorMessage(ctx->db->conn);
-            if (raw && strstr(raw, "is archived and read-only"))
+            gave_up = timed_out(ctx->db);
+            if (gave_up)
+                cJSON_AddStringToObject(entry, "error", ctx->db->failed_primary);
+            else if (raw && strstr(raw, "is archived and read-only"))
                 cJSON_AddStringToObject(entry, "error", "Project is archived and read-only");
             else if (is_refused_transition(raw)) {
                 char *msg = refused_move_msg(ctx->db, ticket_id, new_status_id);
@@ -1614,6 +1628,7 @@ static cJSON *tool_complete_tasks(McpContext *ctx, cJSON *id, cJSON *params) {
                                 "from kabai_get_ticket_detailed)");
 
     int total = cJSON_GetArraySize(ids_j), done = 0;
+    bool gave_up = false;
     cJSON *not_found = cJSON_CreateArray();
     cJSON *failed = cJSON_CreateArray();
     cJSON *invalid = cJSON_CreateArray();
@@ -1621,13 +1636,14 @@ static cJSON *tool_complete_tasks(McpContext *ctx, cJSON *id, cJSON *params) {
         cJSON *item = cJSON_GetArrayItem(ids_j, i);
         if (!cJSON_IsNumber(item) || item->valuedouble != (double)(int)item->valuedouble) {
             cJSON_AddItemToArray(invalid, cJSON_Duplicate(item, 1));
-        } else if (ticket_complete_task(ctx->db, item->valueint)) {
+        } else if (!gave_up && ticket_complete_task(ctx->db, item->valueint)) {
             done++;
-        } else if (ctx->db->last_primary[0]) {
+        } else if (gave_up || ctx->db->last_primary[0]) {
             cJSON *f = cJSON_CreateObject();
             cJSON_AddNumberToObject(f, "task_id", item->valueint);
-            cJSON_AddStringToObject(f, "error", ctx->db->last_primary);
+            cJSON_AddStringToObject(f, "error", gave_up ? NOT_TRIED : ctx->db->last_primary);
             cJSON_AddItemToArray(failed, f);
+            gave_up = gave_up || timed_out(ctx->db);
             db_clear_failure(ctx->db);  /* reported in this entry */
         } else {
             cJSON_AddItemToArray(not_found, cJSON_CreateNumber(item->valueint));
@@ -2111,10 +2127,18 @@ static cJSON *tool_delete_task(McpContext *ctx, cJSON *id, cJSON *params) {
 
     char tid_str[32];
     snprintf(tid_str, sizeof(tid_str), "%d", task_id);
-    const char *q_params[1] = {tid_str};
+    const char *q_params[3] = {tid_str, ctx->agent_name ? ctx->agent_name : "kabai", reason};
+    /* The deletion reason becomes part of the ticket's work log so the
+     * removed acceptance criterion stays auditable. */
     PGresult *res = PQexecParams(ctx->db->conn,
-        "DELETE FROM ticket_tasks WHERE id = $1 RETURNING ticket_id, title",
-        1, NULL, q_params, NULL, NULL, 0);
+        "WITH deleted AS ("
+        "  DELETE FROM ticket_tasks WHERE id = $1 RETURNING ticket_id, title"
+        "), logged AS ("
+        "  INSERT INTO ticket_comments (ticket_id, author, comment_text)"
+        "  SELECT ticket_id, $2, 'Acceptance criterion deleted: \"' || title || '\" — reason: ' || $3"
+        "    FROM deleted"
+        ") SELECT ticket_id FROM deleted",
+        3, NULL, q_params, NULL, NULL, 0);
 
     if (!res || PQresultStatus(res) != PGRES_TUPLES_OK || PQntuples(res) == 0) {
         db_capture_error(ctx->db, res);
@@ -2125,19 +2149,7 @@ static cJSON *tool_delete_task(McpContext *ctx, cJSON *id, cJSON *params) {
     }
 
     int ticket_id = atoi(PQgetvalue(res, 0, 0));
-    char *task_title = strdup(PQgetvalue(res, 0, 1));
     PQclear(res);
-
-    /* The deletion reason becomes part of the ticket's work log so the
-     * removed acceptance criterion stays auditable. */
-    const char *author = ctx->agent_name ? ctx->agent_name : "kabai";
-    char text[1024];
-    snprintf(text, sizeof(text),
-             "Acceptance criterion deleted: \"%s\" — reason: %s",
-             task_title ? task_title : "(unknown)", reason);
-    free(task_title);
-    TicketComment *c = comment_add(ctx->db, ticket_id, author, text);
-    if (c) comment_free(c);
 
     cJSON *r = cJSON_CreateObject();
     cJSON_AddBoolToObject(r, "success", 1);

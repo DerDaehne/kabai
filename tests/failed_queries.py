@@ -173,11 +173,6 @@ def last_escalation_edge_survives_a_failed_check(database, server, ids):
 def a_partial_write_is_not_called_nothing(database, server, ids):
     ticket = ok(server, "kabai_create_ticket", project_id=ids["project"],
                 status_id=ids["columns"]["backlog"], title="partial")["id"]
-    task = ok(server, "kabai_add_task", ticket_id=ticket, title="gone")["id"]
-    with revoked(database, "INSERT", "ticket_comments"):
-        text = refused(server, "kabai_delete_task", task_id=task, reason="r")
-    assert "may already have been saved" in text and "Nothing was changed" not in text, text
-    assert database.sql(f"SELECT count(*) FROM ticket_tasks WHERE id = {task}") == "0"
 
     database.sql("REVOKE UPDATE ON tickets FROM limited")
     database.sql("GRANT UPDATE (title, updated_at) ON tickets TO limited")
@@ -186,6 +181,83 @@ def a_partial_write_is_not_called_nothing(database, server, ids):
     finally:
         database.sql("GRANT ALL ON tickets TO limited")
     assert "may already have been saved" in text, text
+
+
+def a_refusal_after_a_partial_write_says_so(database, server, ids):
+    text = refused(server, "kabai_create_canvas", name="half", project_ids=[999999])
+    assert "may already have been saved" in text and "refused" in text, text
+    assert database.sql("SELECT count(*) FROM canvases WHERE name = 'half'") == "1"
+
+    epic = ok(server, "kabai_create_ticket", project_id=ids["project"], type="epic",
+              status_id=ids["columns"]["backlog"], title="epic")["id"]
+    text = refused(server, "kabai_update_ticket", ticket_id=epic, title="renamed", docs_required=False)
+    assert "may already have been saved" in text, text
+    assert database.sql(f"SELECT title FROM tickets WHERE id = {epic}") == "renamed"
+
+    text = refused(server, "kabai_update_ticket", ticket_id=epic, docs_required=False)
+    assert "docs_required cannot be unset" in text and "SQLSTATE" not in text, text
+
+
+def deleting_a_task_and_logging_the_reason_is_one_step(database, server, ids):
+    task = ok(server, "kabai_add_task", ticket_id=ids["other"], title="gone")["id"]
+    remaining = f"SELECT count(*) FROM ticket_tasks WHERE id = {task}"
+    with revoked(database, "INSERT", "ticket_comments"):
+        text = refused(server, "kabai_delete_task", task_id=task, reason="r")
+    assert "Nothing was changed" in text and database.sql(remaining) == "1", text
+    reason = "ü" * 2000
+    ok(server, "kabai_delete_task", task_id=task, reason=reason)
+    assert database.sql(remaining) == "0"
+    log = ok(server, "kabai_list_comments", ticket_id=ids["other"])
+    assert log[-1]["text"] == f'Acceptance criterion deleted: "gone" — reason: {reason}', log
+    database.sql(f"DELETE FROM ticket_comments WHERE ticket_id = {ids['other']}")
+
+
+def a_canvas_refusal_keeps_its_text(database, server, ids):
+    text_element = ok(server, "kabai_add_canvas_element", canvas_id=ids["canvas"], type="text",
+                      content={"text": "no frame"})["id"]
+    text = refused(server, "kabai_add_canvas_element", canvas_id=ids["canvas"], type="text",
+                   content={"text": "child"}, parent_frame_id=text_element)
+    assert text.startswith("Canvas integrity:"), text
+
+
+def a_batch_stops_at_the_first_timeout(database, server, ids):
+    status = ids["columns"]["backlog"]
+    ticket = ok(server, "kabai_create_ticket", project_id=ids["project"], status_id=status,
+                title="slow", tasks=["a", "b", "c"])["id"]
+    tasks = [t["id"] for t in ok(server, "kabai_get_ticket_detailed", ticket_id=ticket)["tasks"]]
+    database.sql("ALTER ROLE limited SET statement_timeout = '1s'")
+    try:
+        configured = Server(server.binary, database, KABAI_DB_USER="limited")
+        ok(configured, "kabai_list_projects")
+        for table, tool, arguments, entries in (
+                ("ticket_tasks", "kabai_complete_tasks", {"task_ids": tasks}, "failed"),
+                ("tickets", "kabai_move_tickets",
+                 {"ticket_ids": [ticket] * 3, "new_status_id": ids["columns"]["ready"]}, "results")):
+            with locked(database, table):
+                started = time.monotonic()
+                answer = ok(configured, tool, **arguments)
+                assert time.monotonic() - started < 2, f"{tool} waited for every item"
+            errors = [entry["error"] for entry in answer[entries]]
+            assert "statement timeout" in errors[0] and all("Not tried" in e for e in errors[1:]), errors
+            assert len(errors) == 3, errors
+        configured.close()
+    finally:
+        database.sql("ALTER ROLE limited RESET statement_timeout")
+
+
+def an_explicit_zero_means_no_limit(database, server, ids):
+    database.sql("CREATE FUNCTION tell_limit() RETURNS trigger LANGUAGE plpgsql AS "
+                 "$$BEGIN RAISE EXCEPTION 'limit is %', current_setting('statement_timeout'); END$$")
+    database.sql("CREATE TRIGGER tell_limit BEFORE INSERT ON projects FOR EACH ROW EXECUTE FUNCTION tell_limit()")
+    try:
+        for options, limit in (("", "1min"), ("-c statement_timeout=0", "0"), ("-c statement_timeout=7s", "7s")):
+            configured = Server(server.binary, database, KABAI_DB_USER="limited", PGOPTIONS=options)
+            text = refused(configured, "kabai_create_project", slug="limit", name="x")
+            configured.close()
+            assert f"limit is {limit}" in text, f"{options}: {text}"
+    finally:
+        database.sql("DROP TRIGGER tell_limit ON projects")
+        database.sql("DROP FUNCTION tell_limit")
 
 
 def a_rolled_back_write_changed_nothing(database, server, ids):
@@ -254,7 +326,9 @@ def a_configured_statement_timeout_stays(database, server, ids):
 
 CHECKS = [every_reading_tool_reports_a_failed_query, a_schema_mismatch_names_the_migrations,
           empty_stays_empty, a_bad_value_is_not_an_empty_list, last_escalation_edge_survives_a_failed_check,
-          a_partial_write_is_not_called_nothing, a_rolled_back_write_changed_nothing,
+          a_partial_write_is_not_called_nothing, a_refusal_after_a_partial_write_says_so,
+          deleting_a_task_and_logging_the_reason_is_one_step, a_canvas_refusal_keeps_its_text,
+          a_batch_stops_at_the_first_timeout, an_explicit_zero_means_no_limit, a_rolled_back_write_changed_nothing,
           batch_tools_keep_their_partial_answers, a_configured_statement_timeout_stays,
           a_lock_ends_in_an_error_after_a_minute]
 

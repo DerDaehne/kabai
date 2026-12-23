@@ -33,8 +33,11 @@ static const char *canvas_db_error(PGresult *res) {
     /* Trigger RAISE EXCEPTION (verify_canvas_element_parent / _edge_endpoints,
      * V12): the message text is already speaking ("Canvas integrity: ...") —
      * pass it through unchanged, same as kanban_db_error does for P0001. */
-    if (state && strcmp(state, "P0001") == 0 && primary)
-        return primary;
+    if (state && strcmp(state, "P0001") == 0 && primary) {
+        static char text[512];  /* callers clear the result before they read the text */
+        snprintf(text, sizeof(text), "%s", primary);
+        return text;
+    }
 
     if (state && strcmp(state, "23514") == 0) {  /* check_violation */
         if (constraint && strstr(constraint, "canvas_elements_type"))

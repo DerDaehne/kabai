@@ -75,11 +75,11 @@ static bool is_refusal(const char *state) {
            strncmp(state, "23", 2) == 0;
 }
 
-/* A refusal the handler already answers with an error keeps that wording;
- * anything else would pass for success, "[]" or "not found". */
+/* A refusal the handler already answers with an error keeps that wording, unless part of the call
+ * was saved: a repeat would duplicate it. Anything else would pass for success, "[]" or "not found". */
 static bool hides_failed_query(const DatabaseConnection *db, const cJSON *resp) {
     if (!db->query_failed) return false;
-    if (!is_refusal(db->failed_sqlstate) || !mcp_is_tool_error(resp)) return true;
+    if (!is_refusal(db->failed_sqlstate) || db->wrote || !mcp_is_tool_error(resp)) return true;
     const cJSON *result = cJSON_GetObjectItemCaseSensitive(resp, "result");
     const cJSON *content = cJSON_GetObjectItemCaseSensitive(result, "content");
     const cJSON *text = cJSON_GetObjectItemCaseSensitive(cJSON_GetArrayItem(content, 0), "text");
@@ -94,7 +94,7 @@ static const char *way_out(const char *state) {
     if (strncmp(state, "42", 2) == 0)
         return "A human should check that all migrations are applied";
     if (strcmp(state, "57014") == 0)
-        return "Probably another session holds a lock: retry later";
+        return "Probably another session holds a lock, or the transfer was too slow: retry later";
     return "Retry later; if it persists, tell a human";
 }
 
