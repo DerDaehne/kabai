@@ -125,6 +125,8 @@ kabai_assign_ticket {"ticket_id": 123}
 - Mark each task with `kabai_complete_task(task_id)` **immediately** when
   it is verifiably met. NEVER batch-complete all tasks right before closing:
   the task list is live progress state for other agents and humans.
+- Completed without proof, or reworded after completion? Reopen it with
+  `kabai_reopen_task(task_id, reason)`; the reason lands in the work log.
 - The database refuses to move a ticket to `done` while open tasks remain.
   If a criterion turned out to be obsolete, say so in a comment — do not
   silently tick it off.
@@ -242,8 +244,8 @@ may cross projects. Remove wrong links with
   it returns tasks, relations, comments AND `linked_notes` (read those
   notes before starting; see docs chapter). Pass
   `include_role_instruction: false` on repeat calls in the same session and
-  `comments_limit: N` to read only the newest N comments (answer carries
-  `comments_total`).
+  `comments_limit: N` to read only the newest N comments, `0` for none
+  (answer carries `comments_total`).
 - `kabai_get_project(project_id)` for one project's metadata instead of
   listing all.
 

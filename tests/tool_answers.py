@@ -1,0 +1,141 @@
+#!/usr/bin/env python3
+"""What the board tools answer when a call is refused or asks for less.
+
+Usage: tests/tool_answers.py <kabai binary> (same needs as dead_connection.py)
+"""
+import json
+import sys
+import tempfile
+from pathlib import Path
+
+from dead_connection import Database, Server
+
+COLUMNS = [("backlog", None), ("todo", None), ("review", None), ("done", None),
+           ("asking", "human_intervention"), ("answered", "human_answered"), ("island", None)]
+EDGES = [("backlog", "todo"), ("todo", "review"), ("review", "todo"), ("review", "done"),
+         ("asking", "answered")]
+
+
+def ok(server, tool, **arguments):
+    failed, text = server.call(tool, **arguments)
+    assert not failed, f"{tool}: {text}"
+    return json.loads(text)
+
+
+def refused(server, tool, **arguments):
+    failed, text = server.call(tool, **arguments)
+    assert failed, f"{tool} should have been refused: {text}"
+    return text
+
+
+def make_board(server, database):
+    project = ok(server, "kabai_create_project", slug="board", name="Board")["id"]
+    database.sql(f"DELETE FROM status_transitions WHERE project_id = {project}")
+    database.sql(f"DELETE FROM board_statuses WHERE project_id = {project}")
+    ids = {}
+    for position, (name, special) in enumerate(COLUMNS, 1):
+        special = f"'{special}'" if special else "NULL"
+        ids[name] = int(database.sql(
+            "INSERT INTO board_statuses (project_id, name, display_name, position, special_type)"
+            f" VALUES ({project}, '{name}', '{name}', {position}, {special}) RETURNING id"))
+    for source, target in EDGES:
+        database.sql("INSERT INTO status_transitions (project_id, from_status_id, to_status_id)"
+                     f" VALUES ({project}, {ids[source]}, {ids[target]})")
+    return project, ids
+
+
+def new_ticket(server, project, status):
+    return ok(server, "kabai_create_ticket", project_id=project, status_id=status, title="t")["id"]
+
+
+def refused_move_names_targets_and_path(server, database, project, ids):
+    label = {name: f"{name} ({number})" for name, number in ids.items()}
+    ticket = new_ticket(server, project, ids["backlog"])
+    text = refused(server, "kabai_move_ticket", ticket_id=ticket, new_status_id=ids["done"])
+    assert f"{label['backlog']} -> {label['done']} is not allowed" in text, text
+    assert f"Allowed from {label['backlog']}: {label['todo']}, {label['asking']}." in text, text
+    assert text.endswith(f"Shortest path: {label['todo']} -> {label['review']} -> {label['done']}"), text
+
+    batch = ok(server, "kabai_move_tickets", ticket_ids=[ticket], new_status_id=ids["done"])
+    assert batch["results"][0]["error"] == text, batch
+
+    text = refused(server, "kabai_move_ticket", ticket_id=ticket, new_status_id=ids["island"])
+    assert "Shortest path" not in text and label["todo"] in text, text
+
+    foreign = ok(server, "kabai_create_project", slug="other", name="Other")["id"]
+    database.sql(f"DELETE FROM status_transitions WHERE project_id = {foreign}")
+    database.sql(f"DELETE FROM board_statuses WHERE project_id = {foreign}")
+    for special in ("human_intervention", None):
+        special = f"'{special}'" if special else "NULL"
+        column = int(database.sql(
+            "INSERT INTO board_statuses (project_id, name, display_name, position, special_type)"
+            f" VALUES ({foreign}, 'c-' || coalesce({special}, 'plain'), 'c', 90, {special}) RETURNING id"))
+        text = refused(server, "kabai_move_ticket", ticket_id=ticket, new_status_id=column)
+        assert f"status {column} is not a column of this ticket's project" in text, text
+
+    ok(server, "kabai_move_ticket", ticket_id=ticket, new_status_id=ids["asking"])
+    text = refused(server, "kabai_move_ticket", ticket_id=ticket, new_status_id=ids["done"])
+    assert text.endswith(f"Shortest path: {label['answered']} -> {label['done']}"), text
+
+
+def reopened_task_blocks_done_and_logs_the_reason(server, database, project, ids):
+    ticket = new_ticket(server, project, ids["review"])
+    task = ok(server, "kabai_add_task", ticket_id=ticket, title="proof")["id"]
+    assert "already open" in refused(server, "kabai_reopen_task", task_id=task, reason="x")
+    assert "hint" not in ok(server, "kabai_update_task", task_id=task, title="proof 2")
+    ok(server, "kabai_complete_task", task_id=task)
+    assert "kabai_reopen_task" in ok(server, "kabai_update_task", task_id=task, title="proof 3")["hint"]
+
+    assert "reason" in refused(server, "kabai_reopen_task", task_id=task)
+    long_reason = "never verified " * 100
+    assert ok(server, "kabai_reopen_task", task_id=task, reason=long_reason)["is_completed"] is False
+    comments = ok(server, "kabai_list_comments", ticket_id=ticket)
+    assert len(comments) == 1 and "proof 3" in comments[0]["text"] and long_reason in comments[0]["text"], comments
+    refused(server, "kabai_move_ticket", ticket_id=ticket, new_status_id=ids["done"])
+    assert "not found" in refused(server, "kabai_reopen_task", task_id=999999, reason="x")
+
+    ok(server, "kabai_complete_task", task_id=task)
+    ok(server, "kabai_move_ticket", ticket_id=ticket, new_status_id=ids["done"])
+
+
+def comments_limit_zero_returns_none(server, database, project, ids):
+    ticket = new_ticket(server, project, ids["backlog"])
+
+    def read(**limit):
+        answer = ok(server, "kabai_get_ticket_detailed", ticket_id=ticket, **limit)
+        return [c["text"] for c in answer["comments"]], answer.get("comments_total")
+
+    assert read(comments_limit=0) == ([], 0)
+    for text in ("a", "b", "c"):
+        ok(server, "kabai_add_comment", ticket_id=ticket, author="x", text=text)
+    assert read(comments_limit=0) == ([], 3)
+    assert read(comments_limit=-1) == ([], 3)
+    assert read(comments_limit=2) == (["b", "c"], 3)
+    assert read(comments_limit=3) == (["a", "b", "c"], None)
+    assert read() == (["a", "b", "c"], None)
+
+
+def main():
+    failures = 0
+    with tempfile.TemporaryDirectory(prefix="kabai-test-") as root:
+        database = Database(root)
+        try:
+            database.create()
+            server = Server(str(Path(sys.argv[1]).resolve()), database)
+            project, ids = make_board(server, database)
+            for check in (refused_move_names_targets_and_path, reopened_task_blocks_done_and_logs_the_reason,
+                          comments_limit_zero_returns_none):
+                try:
+                    check(server, database, project, ids)
+                    print(f"PASS {check.__name__}")
+                except AssertionError as error:
+                    failures += 1
+                    print(f"FAIL {check.__name__}: {str(error)[:600]}")
+            server.close()
+        finally:
+            database.stop()
+    sys.exit(1 if failures else 0)
+
+
+if __name__ == "__main__":
+    main()

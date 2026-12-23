@@ -882,8 +882,9 @@ static cJSON *tool_get_ticket_detailed(McpContext *ctx, cJSON *id, cJSON *params
 
     int comments_total = 0, comments_limit = 0;
     while (d->comments && d->comments[comments_total]) comments_total++;
-    param_num(params, "comments_limit", &comments_limit);
-    int comments_from = (comments_limit > 0 && comments_total > comments_limit)
+    bool comments_limited = param_num(params, "comments_limit", &comments_limit);
+    if (comments_limit < 0) comments_limit = 0;
+    int comments_from = (comments_limited && comments_total > comments_limit)
                         ? comments_total - comments_limit : 0;
 
     cJSON *comments_arr = cJSON_CreateArray();
@@ -1010,13 +1011,70 @@ static cJSON *tool_get_ticket_detailed(McpContext *ctx, cJSON *id, cJSON *params
     cJSON_AddItemToObject(r, "tasks", tasks_arr);
     cJSON_AddItemToObject(r, "relations", relations_arr);
     cJSON_AddItemToObject(r, "comments", comments_arr);
-    if (comments_from > 0)
+    if (comments_from > 0 || (comments_limited && comments_limit == 0))
         cJSON_AddNumberToObject(r, "comments_total", comments_total);
     cJSON_AddItemToObject(r, "linked_notes", notes_arr);
     cJSON_AddItemToObject(r, "attachments", attachments_arr);
 
     ticket_detailed_free(d);
     return mcp_tool_ok(id, r);
+}
+
+/* Says where a refused move may go instead. The path never leads through human_intervention:
+ * that column is for questions to a human, not a way around the workflow. */
+static const char *refused_move_msg(DatabaseConnection *db, char *buf, size_t size, int ticket_id,
+                                    int target_id) {
+    char ticket[32], target[32];
+    snprintf(ticket, sizeof(ticket), "%d", ticket_id);
+    snprintf(target, sizeof(target), "%d", target_id);
+    const char *qp[2] = {ticket, target};
+    PGresult *res = PQexecParams(db->conn,
+        "WITH RECURSIVE col AS ("
+        "  SELECT b.id, b.position, b.special_type, b.name || ' (' || b.id || ')' AS label,"
+        "         b.id = t.status_id AS is_source"
+        "    FROM tickets t JOIN board_statuses b ON b.project_id = t.project_id WHERE t.id = $1"
+        "), edge AS ("
+        "  SELECT a.id AS src, b.id AS dst, b.label, b.position, b.special_type"
+        "    FROM col a JOIN col b ON a.id <> b.id"
+        "   WHERE b.special_type IS NOT DISTINCT FROM 'human_intervention'"
+        "      OR a.special_type IS NOT DISTINCT FROM 'human_answered'"
+        "      OR EXISTS (SELECT 1 FROM status_transitions s"
+        "                  WHERE s.from_status_id = a.id AND s.to_status_id = b.id)"
+        "), path AS ("
+        "  SELECT id AS last, ARRAY[id] AS ids, ARRAY[]::text[] AS labels FROM col WHERE is_source"
+        "  UNION ALL"
+        "  SELECT e.dst, p.ids || e.dst, p.labels || e.label"
+        "    FROM path p JOIN edge e ON e.src = p.last"
+        "   WHERE e.special_type IS DISTINCT FROM 'human_intervention'"
+        "     AND e.dst <> ALL (p.ids) AND p.last <> $2 AND cardinality(p.ids) <= 4"
+        ") SELECT (SELECT label FROM col WHERE is_source),"
+        "         (SELECT label FROM col WHERE id = $2),"
+        "         (SELECT string_agg(e.label, ', ' ORDER BY e.position)"
+        "            FROM edge e JOIN col c ON c.id = e.src AND c.is_source),"
+        "         (SELECT array_to_string(labels, ' -> ') FROM path WHERE last = $2"
+        "           ORDER BY cardinality(ids), ids LIMIT 1)",
+        2, NULL, qp, NULL, NULL, 0);
+
+    if (!res || PQresultStatus(res) != PGRES_TUPLES_OK || PQgetisnull(res, 0, 0)) {
+        snprintf(buf, size, "Invalid ticket transition: see kabai_list_status_transitions");
+    } else if (PQgetisnull(res, 0, 1)) {
+        snprintf(buf, size, "Invalid ticket transition: status %d is not a column of this ticket's "
+                 "project. Allowed from %s: %s", target_id, PQgetvalue(res, 0, 0), PQgetvalue(res, 0, 2));
+    } else {
+        bool has_path = !PQgetisnull(res, 0, 3);
+        snprintf(buf, size, "Invalid ticket transition: %s -> %s is not allowed. Allowed from %s: %s%s%s",
+                 PQgetvalue(res, 0, 0), PQgetvalue(res, 0, 1), PQgetvalue(res, 0, 0),
+                 PQgetisnull(res, 0, 2) ? "none" : PQgetvalue(res, 0, 2),
+                 has_path ? ". Shortest path: " : "", has_path ? PQgetvalue(res, 0, 3) : "");
+    }
+    if (res) PQclear(res);
+    return buf;
+}
+
+/* The trigger rejects moves outside the graph; a foreign human_intervention column passes it and
+ * fails on the foreign key instead. */
+static bool is_refused_transition(const char *raw) {
+    return raw && (strstr(raw, "Illegaler Kanban-Move") || strstr(raw, "check_ticket_status_project"));
 }
 
 static cJSON *tool_move_ticket(McpContext *ctx, cJSON *id, cJSON *params) {
@@ -1034,8 +1092,11 @@ static cJSON *tool_move_ticket(McpContext *ctx, cJSON *id, cJSON *params) {
         const char *raw = PQerrorMessage(ctx->db->conn);
         if (raw && strstr(raw, "is archived and read-only"))
             return mcp_tool_err(id, ctx->db->last_primary[0] ? ctx->db->last_primary : "Project is archived and read-only");
-        if (raw && strstr(raw, "Illegaler Kanban-Move"))
-            return mcp_tool_err(id, "Invalid ticket transition: check workflow rules");
+        if (is_refused_transition(raw))
+{
+            char buf[1200];
+            return mcp_tool_err(id, refused_move_msg(ctx->db, buf, sizeof(buf), ticket_id, new_status_id));
+        }
         if (raw && strstr(raw, "Akzeptanzkriterium"))
             return mcp_tool_err(id, "Cannot close ticket: open acceptance criteria remain");
         if (raw && strstr(raw, "Epic documentation duty"))
@@ -1088,9 +1149,11 @@ static cJSON *tool_move_tickets(McpContext *ctx, cJSON *id, cJSON *params) {
             const char *raw = PQerrorMessage(ctx->db->conn);
             if (raw && strstr(raw, "is archived and read-only"))
                 cJSON_AddStringToObject(entry, "error", "Project is archived and read-only");
-            else if (raw && strstr(raw, "Illegaler Kanban-Move"))
-                cJSON_AddStringToObject(entry, "error", "Invalid transition");
-            else if (raw && strstr(raw, "Akzeptanzkriterium"))
+            else if (is_refused_transition(raw)) {
+                char buf[1200];
+                cJSON_AddStringToObject(entry, "error",
+                    refused_move_msg(ctx->db, buf, sizeof(buf), ticket_id, new_status_id));
+            } else if (raw && strstr(raw, "Akzeptanzkriterium"))
                 cJSON_AddStringToObject(entry, "error", "Open acceptance criteria remain");
             else if (raw && strstr(raw, "Epic documentation duty"))
                 cJSON_AddStringToObject(entry, "error", "epic cannot close without a linked note");
@@ -1983,7 +2046,51 @@ static cJSON *tool_update_task(McpContext *ctx, cJSON *id, cJSON *params) {
     cJSON_AddNumberToObject(r, "id", atoi(PQgetvalue(res, 0, 0)));
     cJSON_AddNumberToObject(r, "ticket_id", atoi(PQgetvalue(res, 0, 1)));
     cJSON_AddStringToObject(r, "title", PQgetvalue(res, 0, 2));
-    cJSON_AddBoolToObject(r, "is_completed", PQgetvalue(res, 0, 3)[0] == 't');
+    bool completed = PQgetvalue(res, 0, 3)[0] == 't';
+    cJSON_AddBoolToObject(r, "is_completed", completed);
+    if (completed)
+        cJSON_AddStringToObject(r, "hint", "This task was already completed. If the new wording is "
+                                "not verified yet, reopen it with kabai_reopen_task");
+    PQclear(res);
+    return mcp_tool_ok(id, r);
+}
+
+static cJSON *tool_reopen_task(McpContext *ctx, cJSON *id, cJSON *params) {
+    int task_id;
+    if (!param_num(params, "task_id", &task_id))
+        return mcp_tool_err(id, "Missing required parameter: task_id");
+    const char *reason = param_str(params, "reason");
+    if (!reason || reason[0] == '\0')
+        return mcp_tool_err(id, "Missing required parameter: reason (required for audit trail)");
+
+    char tid_str[32];
+    snprintf(tid_str, sizeof(tid_str), "%d", task_id);
+    const char *q_params[3] = {tid_str, ctx->agent_name ? ctx->agent_name : "kabai", reason};
+    db_clear_error(ctx->db);
+    PGresult *res = PQexecParams(ctx->db->conn,
+        "WITH reopened AS ("
+        "  UPDATE ticket_tasks SET is_completed = FALSE WHERE id = $1 AND is_completed"
+        "  RETURNING ticket_id, title"
+        "), logged AS ("
+        "  INSERT INTO ticket_comments (ticket_id, author, comment_text)"
+        "  SELECT ticket_id, $2, 'Acceptance criterion reopened: \"' || title || '\" — reason: ' || $3"
+        "    FROM reopened"
+        ") SELECT ticket_id, title FROM reopened",
+        3, NULL, q_params, NULL, NULL, 0);
+
+    if (!res || PQresultStatus(res) != PGRES_TUPLES_OK || PQntuples(res) == 0) {
+        db_capture_error(ctx->db, res);
+        if (res) PQclear(res);
+        return ctx->db->last_primary[0]
+            ? kanban_db_error(ctx, id, "Failed to reopen task")
+            : mcp_tool_err(id, "Task not found, or it is already open. Nothing was changed");
+    }
+
+    cJSON *r = cJSON_CreateObject();
+    cJSON_AddNumberToObject(r, "id", task_id);
+    cJSON_AddNumberToObject(r, "ticket_id", atoi(PQgetvalue(res, 0, 0)));
+    cJSON_AddStringToObject(r, "title", PQgetvalue(res, 0, 1));
+    cJSON_AddBoolToObject(r, "is_completed", 0);
     PQclear(res);
     return mcp_tool_ok(id, r);
 }
@@ -2164,8 +2271,8 @@ void kanban_register_tools(McpRegistry *r) {
         "Pass false after the first call to avoid repeating the same instruction for tickets in the same column.",
         false);
     schema_num(s, "comments_limit",
-        "Return only the newest N work-log comments (optional, default: all). When "
-        "older ones are cut, the answer carries comments_total; read them via "
+        "Return only the newest N work-log comments (optional, default: all; 0 returns none). "
+        "When comments are left out, the answer carries comments_total; read them via "
         "kabai_list_comments.", false);
     mcp_registry_add(r, "kabai_get_ticket_detailed",
         "Get ticket with all tasks (acceptance criteria), work log, timestamps, "
@@ -2184,7 +2291,8 @@ void kanban_register_tools(McpRegistry *r) {
     schema_num(s, "status_id", "Alias of new_status_id (optional)", false);
     mcp_registry_add(r, "kabai_move_ticket",
         "Move a ticket to a new column. Rejected by the database if the transition "
-        "is not in the workflow graph or if acceptance criteria are unmet.",
+        "is not in the workflow graph or if acceptance criteria are unmet. A refused "
+        "transition names the allowed targets and, if there is one, the shortest path.",
         s, tool_move_ticket);
 
     s = schema_new();
@@ -2394,6 +2502,15 @@ void kanban_register_tools(McpRegistry *r) {
     schema_str(s, "title",   "Corrected task / acceptance criterion text", true);
     mcp_registry_add(r, "kabai_update_task",
         "Correct the title of an acceptance criterion task", s, tool_update_task);
+
+    s = schema_new();
+    schema_num(s, "task_id", "Numeric task ID (from get_ticket_detailed)", true);
+    schema_str(s, "reason", "Why the criterion is open again (logged as a comment)", true);
+    mcp_registry_add(r, "kabai_reopen_task",
+        "Reopen a completed acceptance criterion task, e.g. after its wording changed or it "
+        "was completed without proof. The reason is logged as a work-log comment; the ticket "
+        "cannot move to 'done' until the task is completed again.",
+        s, tool_reopen_task);
 
     s = schema_new();
     schema_num(s, "task_id", "Numeric task ID (from get_ticket_detailed)", true);

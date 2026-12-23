@@ -83,10 +83,11 @@ and improvise.
 4. **One task per acceptance criterion** (`kabai_add_task`);
    `kabai_complete_task` immediately when met, never batched at the end
    (`kabai_complete_tasks` only for criteria that were met at the same time).
+   `kabai_reopen_task(task_id, reason)` takes a wrong tick back.
 5. **Comment the work log** (`kabai_add_comment`): pickup, decisions,
    blockers, and a completion comment with real verification output.
 6. **Move only along the transition graph** (`kabai_move_ticket`). The DB
-   rejects illegal moves, open tasks at done, and missing note links when
+   rejects illegal moves (the error names the allowed targets), open tasks at done, and missing note links when
    `docs_required` is set.
 7. **Blocked on a human decision?** Write the question as a comment, move
    the ticket to the `human_intervention` column, stop. Resume from

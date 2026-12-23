@@ -135,7 +135,7 @@ kabai/
 | `kabai_move_ticket` / `kabai_move_tickets` | workflow moves (graph + guards enforced) |
 | `kabai_assign_ticket` | assignee + model from env |
 | `kabai_link_tickets` / `kabai_unlink_tickets` | parent_of, blocks (from done before to starts; `blocked_by` as reverse reading), duplicate_of, relates_to; `link_type` is an alias of `relation_type` |
-| `kabai_add_task` / `kabai_complete_task` / `kabai_complete_tasks` | acceptance criteria (open tasks block done); `add_task` takes `titles[]`, `link_tickets` takes `links[]` as atomic batches |
+| `kabai_add_task` / `kabai_complete_task` / `kabai_complete_tasks` / `kabai_reopen_task` | acceptance criteria (open tasks block done; reopening needs a reason); `add_task` takes `titles[]`, `link_tickets` takes `links[]` as atomic batches |
 | `kabai_add_comment` / `kabai_list_comments` | work log |
 | `kabai_add_attachment` / `kabai_delete_attachment` / `kabai_get_attachment` | image attachments (PNG/JPEG/WebP/GIF, ≤ 10 MiB, type detected from bytes); upload by `file_path` or `data_base64`, `description` (alt-text) required; delete unlinks per ticket and removes unreferenced images |
 
