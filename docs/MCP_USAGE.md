@@ -237,6 +237,7 @@ with a descriptive error message.
 | Symptom | Cause / fix |
 |---------|-------------|
 | "Connection refused" | PostgreSQL not running or wrong `KABAI_DB_*` values |
+| "Database unreachable" / "connection lost during this call" | The server reconnects on the next call, no restart needed. After "connection lost", read before repeating a write |
 | "Illegal Kanban-Move" | Transition not in the project's workflow graph — read `kabai_list_status_transitions` first |
 | "Open acceptance criteria" | Ticket has incomplete tasks; complete them before moving to `done` |
 | Move to `done` rejected with docs message | Ticket has `docs_required: true` and no linked note — link one via `kabai_docs_link_ticket` |

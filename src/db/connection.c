@@ -10,17 +10,23 @@ DatabaseConnection* db_connect(
     const char *user,
     const char *password
 ) {
-    char conninfo[1024];
-    snprintf(conninfo, sizeof(conninfo),
-        "host=%s port=%s dbname=%s user=%s password=%s",
+    /* Without the timeouts a hanging (not closed) connection blocks a tool forever. */
+    const char *keywords[] = {
+        "host", "port", "dbname", "user", "password",
+        "connect_timeout", "keepalives_idle", "keepalives_interval",
+        "keepalives_count", "tcp_user_timeout", NULL
+    };
+    const char *values[] = {
         host ? host : "localhost",
         port ? port : "5432",
         dbname ? dbname : "kabai",
         user ? user : "postgres",
-        password ? password : "");
-    
-    PGconn *conn = PQconnectdb(conninfo);
-    
+        password ? password : "",
+        "5", "30", "10", "3", "30000", NULL
+    };
+
+    PGconn *conn = PQconnectdbParams(keywords, values, 0);
+
     if (PQstatus(conn) != CONNECTION_OK) {
         fprintf(stderr, "Connection to database failed: %s\n", PQerrorMessage(conn));
         PQfinish(conn);
@@ -36,6 +42,19 @@ DatabaseConnection* db_connect(
     db->conn = conn;
     db_clear_error(db);
     return db;
+}
+
+/* A socket closed by the server only shows once libpq has read it: the first
+ * read gets the server's goodbye message, the second the end of stream. */
+static int connection_alive(PGconn *conn) {
+    return PQconsumeInput(conn) && PQconsumeInput(conn)
+        && PQstatus(conn) == CONNECTION_OK;
+}
+
+int db_ensure_connected(DatabaseConnection *db) {
+    if (connection_alive(db->conn)) return 1;
+    PQreset(db->conn);
+    return PQstatus(db->conn) == CONNECTION_OK;
 }
 
 void db_clear_error(DatabaseConnection *db) {

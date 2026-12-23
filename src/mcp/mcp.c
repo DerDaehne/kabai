@@ -68,7 +68,24 @@ cJSON *mcp_registry_dispatch(McpRegistry *r, McpContext *ctx, cJSON *id,
                              const char *name, cJSON *params) {
     McpToolEntry *e = registry_find(r, name);
     if (!e) return NULL;
-    return e->handler(ctx, id, params);
+
+    if (!db_ensure_connected(ctx->db))
+        return mcp_tool_err(id,
+            "Database unreachable: the tool did not run and nothing was changed. "
+            "Check that PostgreSQL is running, then retry shortly");
+
+    cJSON *resp = e->handler(ctx, id, params);
+
+    /* Handlers read a failed query as "no rows", so nothing they built on a
+     * broken connection can be trusted. Never repeated: a write may have landed. */
+    if (PQstatus(ctx->db->conn) != CONNECTION_OK) {
+        cJSON_Delete(resp);
+        return mcp_tool_err(id,
+            "Database connection lost during this call, its result was discarded. "
+            "A write may or may not have been applied: check with a read before "
+            "repeating it. The next call reconnects");
+    }
+    return resp;
 }
 
 void mcp_registry_list_tools(McpRegistry *r, cJSON *tools_array) {

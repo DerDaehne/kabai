@@ -42,6 +42,9 @@ do all board and knowledge-base work through its tools. NEVER bypass them:
 - If a tool call fails or a tool seems missing, the correct reaction is to
   resolve the tool name (next section) or report the MCP setup problem —
   not to fall back to another access path.
+- "Database unreachable" or "connection lost" is such a failure, never an
+  empty board: retry later, and after "connection lost" read before you
+  repeat a write.
 
 ## Tool names vary by client
 

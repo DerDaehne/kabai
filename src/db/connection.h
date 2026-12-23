@@ -42,6 +42,13 @@ DatabaseConnection* db_connect(
 void db_disconnect(DatabaseConnection *db);
 
 /**
+ * @brief Reconnect once if the server has closed the connection. Call only
+ *        between tool runs: session state and open transactions are lost.
+ * @return 1 if the connection is usable
+ */
+int db_ensure_connected(DatabaseConnection *db);
+
+/**
  * @brief Reset the captured error details (call before a query whose
  *        failure details should be reported)
  */
