@@ -183,6 +183,20 @@ def a_partial_write_is_not_called_nothing(database, server, ids):
     assert "may already have been saved" in text, text
 
 
+def no_ticket_is_saved_when_its_column_cannot_be_named(database, server, ids):
+    place = dict(project_id=ids["project"], status_id=ids["columns"]["backlog"])
+    database.sql("REVOKE SELECT ON board_statuses FROM limited")
+    database.sql("GRANT SELECT (id, project_id, special_type) ON board_statuses TO limited")
+    try:
+        texts = [refused(server, "kabai_create_ticket", title="unnamed", **place),
+                 refused(server, "kabai_create_tickets", items=[{"title": "unnamed"}], **place)]
+    finally:
+        database.sql("REVOKE SELECT (id, project_id, special_type) ON board_statuses FROM limited")
+        database.sql("GRANT ALL ON board_statuses TO limited")
+    assert all("SQLSTATE 42501" in text for text in texts), texts
+    assert database.sql("SELECT count(*) FROM tickets WHERE title = 'unnamed'") == "0", texts
+
+
 def a_refusal_after_a_partial_write_says_so(database, server, ids):
     text = refused(server, "kabai_create_canvas", name="half", project_ids=[999999])
     assert "may already have been saved" in text and "refused" in text, text
@@ -326,7 +340,8 @@ def a_configured_statement_timeout_stays(database, server, ids):
 
 CHECKS = [every_reading_tool_reports_a_failed_query, a_schema_mismatch_names_the_migrations,
           empty_stays_empty, a_bad_value_is_not_an_empty_list, last_escalation_edge_survives_a_failed_check,
-          a_partial_write_is_not_called_nothing, a_refusal_after_a_partial_write_says_so,
+          a_partial_write_is_not_called_nothing, no_ticket_is_saved_when_its_column_cannot_be_named,
+          a_refusal_after_a_partial_write_says_so,
           deleting_a_task_and_logging_the_reason_is_one_step, a_canvas_refusal_keeps_its_text,
           a_batch_stops_at_the_first_timeout, an_explicit_zero_means_no_limit, a_rolled_back_write_changed_nothing,
           batch_tools_keep_their_partial_answers, a_configured_statement_timeout_stays,

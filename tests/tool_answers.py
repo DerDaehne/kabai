@@ -167,10 +167,10 @@ def written_comment_is_confirmed_without_its_text(server, database, project, ids
 
 def created_tickets_name_their_column(server, database, project, ids):
     one = ok(server, "kabai_create_ticket", project_id=project, status_id=ids["todo"], title="t")
-    assert one["status_name"] == "todo", one
+    assert one.get("status_name") == "todo", one
     many = ok(server, "kabai_create_tickets", project_id=project, status_id=ids["todo"],
               items=[{"title": "a"}, {"title": "b", "status_id": ids["review"]}])
-    assert [row["status_name"] for row in many] == ["todo", "review"], many
+    assert [row.get("status_name") for row in many] == ["todo", "review"], many
 
 
 def lists_leave_descriptions_out_and_say_so(server, database, project, ids):
@@ -192,6 +192,7 @@ def lists_leave_descriptions_out_and_say_so(server, database, project, ids):
     assert rows["told"]["description_chars"] == len("für später"), rows
     assert len(notes) == 1 and "summary:false" in notes[0], notes
     assert read(summary=True) == (rows, [])
+    assert read(summary="false") == (rows, notes), "a value that is no boolean must not hide the note"
     rows, notes = read(summary=False)
     assert rows["told"]["description"] == "für später" and not notes, (rows, notes)
     assert "description_chars" not in rows["told"], rows
@@ -212,6 +213,8 @@ def lists_only_the_tickets_asked_for(server, database, project, ids):
     assert listed == [first] and notes[0].endswith(f": {unknown}"), (listed, notes)
     listed, notes = read([first, third], status_id=ids["todo"])
     assert listed == [] and notes[0].endswith(f": {first}, {third}"), (listed, notes)
+    listed, notes = read([first, third], limit=1)
+    assert listed == [first] and "beyond limit" in notes[0], (listed, notes)
     assert read(list(range(2000000001, 2000000101)))[1][0].endswith(", 2000000100")
     for wrong in ([], [1.5], ["1"], 7, list(range(1, 102))):
         assert "ids" in refused(server, "kabai_list_tickets", project_id=project, ids=wrong)

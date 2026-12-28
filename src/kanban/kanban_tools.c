@@ -671,7 +671,7 @@ static cJSON *listed_tickets(cJSON *id, cJSON *rows, const cJSON *ids, bool desc
     snprintf(note, sizeof(note), "%s%s%s",
              descriptions_left_out ? "Descriptions are left out (description_chars says how long "
                                      "each is). Pass summary:false to get them.\n" : "",
-             pos ? "Not in this list (unknown, in another project or filtered out): " : "",
+             pos ? "Not in this list (unknown, in another project, filtered out or beyond limit/offset): " : "",
              missing);
     return mcp_tool_ok_with_note(id, rows, note);
 }
@@ -690,7 +690,7 @@ static cJSON *tool_list_tickets(McpContext *ctx, cJSON *id, cJSON *params) {
     const char *type_filter = param_str(params, "type");
     const char *assignee_filter = param_str(params, "assignee");
     bool summary = param_bool(params, "summary", true);
-    bool summary_by_default = !opt(params, "summary");
+    bool summary_by_default = !cJSON_IsBool(opt(params, "summary"));
     cJSON *ids = opt(params, "ids");
     char ids_filter[MAX_LISTED_IDS * 12 + 2];
     if (ids) {
