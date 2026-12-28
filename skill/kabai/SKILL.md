@@ -171,6 +171,10 @@ is deleted unless a canvas element uses it.
   pickup read the older ones too** when `comments_hint` names some: decisions
   often stand there. Pass `include_role_instruction: false` on repeat calls
   and `include_description: false` when you only need tasks and comments.
+- **Older connection?** The shorter answers need kabai 0.8.0. If your
+  `kabai_list_tickets` has no `ids` parameter, you still talk to an older
+  server: it ignores unknown parameters silently, so pass `summary: true`
+  for lists, do not use `ids`, and expect all comments.
 - Discover knowledge entry points via
   `kabai_docs_list_notes(kind: "hub", summary: true)`.
 - `kabai_list_canvases` is the cheap overview; call `kabai_get_canvas`

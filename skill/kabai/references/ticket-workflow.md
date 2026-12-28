@@ -237,6 +237,10 @@ may cross projects. Remove wrong links with
 
 ## 9. Reading efficiently
 
+- **Older connection?** The shorter answers need kabai 0.8.0. If your
+  `kabai_list_tickets` has no `ids` parameter, you still talk to an older
+  server: it ignores unknown parameters silently, so pass `summary: true`
+  for lists, do not use `ids`, and expect all comments.
 - Overviews: `kabai_list_tickets(project_id, status_id?, assignee?, limit?,
   offset?)` — descriptions are left out (`description_chars` says how long
   each is; `summary: false` returns them); paginate instead of fetching
