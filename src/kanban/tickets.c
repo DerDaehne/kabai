@@ -160,12 +160,12 @@ static Ticket **parse_ticket_rows(PGresult *res) {
 
 Ticket **ticket_list_filtered(DatabaseConnection *db, int project_id, int status_id,
                                const char *type_filter, const char *assignee_filter, bool workable,
-                               int limit, int offset) {
+                               const char *ids_filter, int limit, int offset) {
     if (!db) return NULL;
 
     /* Build query dynamically to avoid combinatorial explosion of variants */
     char query[1536];
-    const char *params[7];
+    const char *params[8];
     int nparams = 0;
     char proj_str[32], sid_str[32], lim_str[32], off_str[32];
 
@@ -197,6 +197,13 @@ Ticket **ticket_list_filtered(DatabaseConnection *db, int project_id, int status
         params[nparams++] = assignee_filter;
         qpos += snprintf(query + qpos, sizeof(query) - qpos,
                          " AND assignee = $%d", nparams);
+        if (qpos < 0 || qpos >= (int)sizeof(query)) return NULL;
+    }
+
+    if (ids_filter) {
+        params[nparams++] = ids_filter;
+        qpos += snprintf(query + qpos, sizeof(query) - qpos,
+                         " AND id = ANY($%d::int[])", nparams);
         if (qpos < 0 || qpos >= (int)sizeof(query)) return NULL;
     }
 

@@ -86,9 +86,13 @@ class Server:
         return json.loads(line)["result"]
 
     def call(self, tool, **arguments):
+        failed, texts = self.call_texts(tool, **arguments)
+        return failed, texts[0]
+
+    def call_texts(self, tool, **arguments):
         self.send("tools/call", {"name": tool, "arguments": arguments})
         result = self.receive()
-        return result["isError"], result["content"][0]["text"]
+        return result["isError"], [b["text"] for b in result["content"] if b["type"] == "text"]
 
     def close(self):
         self.process.stdin.close()

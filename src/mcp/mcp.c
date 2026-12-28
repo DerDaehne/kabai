@@ -210,6 +210,19 @@ cJSON *mcp_tool_ok(cJSON *id, cJSON *data) {
     return jsonrpc_result(id, result);
 }
 
+/* Success with a second text block for the reader. The first block stays the
+ * plain data, so callers that parse it see no change. Consumes data. */
+cJSON *mcp_tool_ok_with_note(cJSON *id, cJSON *data, const char *note) {
+    cJSON *item = cJSON_CreateObject();
+    cJSON_AddStringToObject(item, "type", "text");
+    cJSON_AddStringToObject(item, "text", note);
+
+    cJSON *response = mcp_tool_ok(id, data);
+    cJSON *result = cJSON_GetObjectItemCaseSensitive(response, "result");
+    cJSON_AddItemToArray(cJSON_GetObjectItemCaseSensitive(result, "content"), item);
+    return response;
+}
+
 /* Success with a text block (metadata) followed by an image content block
  * (MCP image content: {"type":"image","data":<base64>,"mimeType":...}).
  * Consumes data; base64_data/mime_type are borrowed. */

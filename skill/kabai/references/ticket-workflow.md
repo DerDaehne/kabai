@@ -57,7 +57,7 @@ kabai_list_board_statuses {"project_id": 4}
   `kabai_search_tickets(query)` (add `project_id` to restrict; words are
   ANDed, `"phrase"`, `OR`, `-word`; no stemming; hits are lean with a snippet,
   `full: true` adds descriptions) with 1–3 keyword variants
-  (and/or `kabai_list_tickets(project_id, summary: true)` for an overview).
+  (and/or `kabai_list_tickets(project_id)` for an overview).
   If a near-duplicate exists: `kabai_add_comment` on the existing ticket
   with your addition instead of creating a new one, or link the tickets
   with `relates_to`/`duplicate_of`. NEVER create a second ticket for the
@@ -105,13 +105,14 @@ kabai_assign_ticket {"ticket_id": 123}
   ref is kept and the ref is still replaced (`$$t1` becomes `$#<id>`), so
   write such text without the ref name. An unknown or duplicate ref or an invalid item creates
   nothing; the error names the item index and ref. The answer is
-  `[{ref, id, status_id}]`.
+  `[{ref, id, status_id, status_name}]`.
 - `kabai_add_task(ticket_id, titles: [...])` and
   `kabai_link_tickets(links: [{from_ticket_id, to_ticket_id, relation_type}])`
   are the atomic batch forms for tasks and relations.
 - **Write answers are slim:** `create_ticket` returns
-  `{id, project_id, status_id, title}`; pass `verbose: true` for the full echo.
-  Do not rely on the description coming back.
+  `{id, project_id, status_id, status_name, title}`, `add_comment` returns
+  `{id, ticket_id, chars, created_at}`; pass `verbose: true` for the full echo.
+  Do not rely on the text coming back.
 - Assign (`kabai_assign_ticket`) only the tickets you actually start working;
   the batch tools do not assign.
 
@@ -236,16 +237,21 @@ may cross projects. Remove wrong links with
 
 ## 9. Reading efficiently
 
-- Overviews: `kabai_list_tickets(project_id, summary: true, status_id?, assignee?,
-  limit?, offset?)` — summary omits descriptions; paginate instead of
-  fetching everything.
+- Overviews: `kabai_list_tickets(project_id, status_id?, assignee?, limit?,
+  offset?)` — descriptions are left out (`description_chars` says how long
+  each is; `summary: false` returns them); paginate instead of fetching
+  everything.
+- Certain tickets at once: `kabai_list_tickets(project_id, ids: [12, 15])`;
+  IDs it could not list are named after the list.
 - Single ticket: `kabai_get_ticket` for a quick look;
   `kabai_get_ticket_detailed` only when you actually pick the ticket up —
   it returns tasks, relations, comments AND `linked_notes` (read those
   notes before starting; see docs chapter). Pass
   `include_role_instruction: false` on repeat calls in the same session and
-  `comments_limit: N` to read only the newest N comments, `0` for none
-  (answer carries `comments_total`).
+  `include_description: false` when tasks and comments are enough.
+- It returns only the newest 3 comments. If `comments_hint` names older
+  ones, read them before you work on the ticket: `comments_limit: N` or
+  `kabai_list_comments`. `comments_limit: 0` returns none.
 - `kabai_get_project(project_id)` for one project's metadata instead of
   listing all.
 

@@ -52,6 +52,10 @@ cJSON *mcp_tool_ok(cJSON *id, cJSON *data);
 bool mcp_is_tool_error(const cJSON *resp);
 cJSON *mcp_tool_err(cJSON *id, const char *message);
 
+/* mcp_tool_ok plus a second text block with a note for the reader, e.g. what
+ * was left out. Consumes data; note is borrowed. */
+cJSON *mcp_tool_ok_with_note(cJSON *id, cJSON *data, const char *note);
+
 /* Success with an extra image content block appended after the text block
  * (metadata as JSON text, same as mcp_tool_ok, plus
  * {"type":"image","data":<base64>,"mimeType":mime_type}). Consumes data.

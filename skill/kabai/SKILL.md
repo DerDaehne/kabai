@@ -164,11 +164,13 @@ is deleted unless a canvas element uses it.
 
 ## Efficiency
 
-- `summary: true` + `limit`/`offset` for all listings; `body_chars` tells
-  you a note's retrieval cost before `get_note`.
-- `kabai_get_ticket_detailed` only on pickup; pass `comments_limit: N` for
-  only the newest N comments and
-  `include_role_instruction: false` on repeat calls.
+- `kabai_list_tickets` leaves descriptions out by itself (`summary: false`
+  returns them). For notes pass `summary: true`; `body_chars` tells you a
+  note's retrieval cost before `get_note`. Use `limit`/`offset` everywhere.
+- `kabai_get_ticket_detailed` returns only the newest 3 comments. **On
+  pickup read the older ones too** when `comments_hint` names some: decisions
+  often stand there. Pass `include_role_instruction: false` on repeat calls
+  and `include_description: false` when you only need tasks and comments.
 - Discover knowledge entry points via
   `kabai_docs_list_notes(kind: "hub", summary: true)`.
 - `kabai_list_canvases` is the cheap overview; call `kabai_get_canvas`

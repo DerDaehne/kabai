@@ -130,7 +130,101 @@ def comments_limit_zero_returns_none(server, database, project, ids):
     assert read(comments_limit=-1) == ([], 3)
     assert read(comments_limit=2) == (["b", "c"], 3)
     assert read(comments_limit=3) == (["a", "b", "c"], None)
-    assert read() == (["a", "b", "c"], None)
+
+
+def older_comments_are_left_out_unless_asked_for(server, database, project, ids):
+    ticket = new_ticket(server, project, ids["backlog"])
+
+    def read(**limit):
+        answer = ok(server, "kabai_get_ticket_detailed", ticket_id=ticket, **limit)
+        return [c["text"] for c in answer["comments"]], answer
+
+    for text in ("a", "b", "c"):
+        ok(server, "kabai_add_comment", ticket_id=ticket, author="x", text=text)
+    texts, answer = read()
+    assert texts == ["a", "b", "c"] and "comments_total" not in answer, answer
+    assert "comments_hint" not in answer, answer
+
+    for text in ("d", "e"):
+        ok(server, "kabai_add_comment", ticket_id=ticket, author="x", text=text)
+    texts, answer = read()
+    assert texts == ["c", "d", "e"] and answer["comments_total"] == 5, answer
+    assert answer["comments_hint"].startswith("2 older comments"), answer
+    assert "comments_limit:5" in answer["comments_hint"], answer
+    texts, answer = read(comments_limit=5)
+    assert texts == ["a", "b", "c", "d", "e"] and "comments_hint" not in answer, answer
+
+
+def written_comment_is_confirmed_without_its_text(server, database, project, ids):
+    ticket = new_ticket(server, project, ids["backlog"])
+    said = dict(ticket_id=ticket, author="x", text="Größe geprüft")
+    slim = ok(server, "kabai_add_comment", **said)
+    assert set(slim) == {"id", "ticket_id", "chars", "created_at"}, slim
+    assert slim["chars"] == len(said["text"]), slim
+    full = ok(server, "kabai_add_comment", verbose=True, **said)
+    assert full.items() >= said.items() and "chars" not in full, full
+
+
+def created_tickets_name_their_column(server, database, project, ids):
+    one = ok(server, "kabai_create_ticket", project_id=project, status_id=ids["todo"], title="t")
+    assert one["status_name"] == "todo", one
+    many = ok(server, "kabai_create_tickets", project_id=project, status_id=ids["todo"],
+              items=[{"title": "a"}, {"title": "b", "status_id": ids["review"]}])
+    assert [row["status_name"] for row in many] == ["todo", "review"], many
+
+
+def lists_leave_descriptions_out_and_say_so(server, database, project, ids):
+    ok(server, "kabai_create_ticket", project_id=project, status_id=ids["island"], title="plain")
+
+    def read(**arguments):
+        failed, texts = server.call_texts("kabai_list_tickets", project_id=project,
+                                          status_id=ids["island"], **arguments)
+        assert not failed, texts
+        return {row["title"]: row for row in json.loads(texts[0])}, texts[1:]
+
+    rows, notes = read()
+    assert "description_chars" not in rows["plain"] and not notes, (rows, notes)
+
+    ok(server, "kabai_create_ticket", project_id=project, status_id=ids["island"], title="told",
+       description="für später")
+    rows, notes = read()
+    assert "description" not in rows["told"], rows
+    assert rows["told"]["description_chars"] == len("für später"), rows
+    assert len(notes) == 1 and "summary:false" in notes[0], notes
+    assert read(summary=True) == (rows, [])
+    rows, notes = read(summary=False)
+    assert rows["told"]["description"] == "für später" and not notes, (rows, notes)
+    assert "description_chars" not in rows["told"], rows
+
+
+def lists_only_the_tickets_asked_for(server, database, project, ids):
+    first, _, third = (new_ticket(server, project, ids["backlog"]) for _ in range(3))
+    unknown = 999999
+
+    def read(wanted, **arguments):
+        failed, texts = server.call_texts("kabai_list_tickets", project_id=project, ids=wanted,
+                                          **arguments)
+        assert not failed, texts
+        return [row["id"] for row in json.loads(texts[0])], texts[1:]
+
+    assert read([third, first]) == ([first, third], [])
+    listed, notes = read([first, unknown])
+    assert listed == [first] and notes[0].endswith(f": {unknown}"), (listed, notes)
+    listed, notes = read([first, third], status_id=ids["todo"])
+    assert listed == [] and notes[0].endswith(f": {first}, {third}"), (listed, notes)
+    assert read(list(range(2000000001, 2000000101)))[1][0].endswith(", 2000000100")
+    for wrong in ([], [1.5], ["1"], 7, list(range(1, 102))):
+        assert "ids" in refused(server, "kabai_list_tickets", project_id=project, ids=wrong)
+
+
+def description_can_be_left_out_of_the_details(server, database, project, ids):
+    ticket = ok(server, "kabai_create_ticket", project_id=project, status_id=ids["backlog"],
+                title="t", description="für später", tasks=["a"])["id"]
+    full = ok(server, "kabai_get_ticket_detailed", ticket_id=ticket)
+    slim = ok(server, "kabai_get_ticket_detailed", ticket_id=ticket, include_description=False)
+    assert full["ticket"].pop("description") == "für später", full
+    assert slim["ticket"].pop("description_chars") == len("für später"), slim
+    assert slim == full, slim
 
 
 def main():
@@ -143,7 +237,13 @@ def main():
             project, ids = make_board(server, database)
             for check in (refused_move_names_targets_and_path, long_paths_and_names_stay_complete,
                           reopened_task_blocks_done_and_logs_the_reason,
-                          comments_limit_zero_returns_none):
+                          comments_limit_zero_returns_none,
+                          older_comments_are_left_out_unless_asked_for,
+                          written_comment_is_confirmed_without_its_text,
+                          created_tickets_name_their_column,
+                          lists_leave_descriptions_out_and_say_so,
+                          lists_only_the_tickets_asked_for,
+                          description_can_be_left_out_of_the_details):
                 try:
                     check(server, database, project, ids)
                     print(f"PASS {check.__name__}")

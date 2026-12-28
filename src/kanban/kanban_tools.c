@@ -151,6 +151,8 @@ static cJSON *tool_get_project(McpContext *ctx, cJSON *id, cJSON *params) {
 /* ---- Bulk planning: ticket + tasks + relations in one transaction ---- */
 
 #define MAX_BATCH_ITEMS 50
+#define MAX_LISTED_IDS 100
+#define DEFAULT_COMMENTS 3  /* newest work-log comments kabai_get_ticket_detailed returns unasked */
 #define REF_MAX 64
 #define MAX_BATCH_LIST 100  /* titles[] and links[] */
 
@@ -424,6 +426,34 @@ static cJSON *apply_extras(McpContext *ctx, cJSON *id, int new_id, cJSON *spec,
     return err ? err : link_list(ctx, id, new_id, spec, "blocked_by", refs, where);
 }
 
+/* Characters, not bytes: what the reader of a text counts. */
+static int utf8_length(const char *s) {
+    int n = 0;
+    for (; *s; s++) n += (*s & 0xC0) != 0x80;
+    return n;
+}
+
+/* The project's columns as (id, name) rows; the caller clears them. NULL on failure. */
+static PGresult *load_columns(DatabaseConnection *db, int project_id) {
+    char pid[32];
+    snprintf(pid, sizeof(pid), "%d", project_id);
+    const char *qp[1] = {pid};
+    db_clear_error(db);
+    PGresult *res = PQexecParams(db->conn,
+        "SELECT id, name FROM board_statuses WHERE project_id = $1", 1, NULL, qp, NULL, NULL, 0);
+    if (res && PQresultStatus(res) == PGRES_TUPLES_OK) return res;
+    db_capture_error(db, res);
+    if (res) PQclear(res);
+    return NULL;
+}
+
+static void add_column(cJSON *o, int status_id, const PGresult *columns) {
+    cJSON_AddNumberToObject(o, "status_id", status_id);
+    for (int i = 0; i < PQntuples(columns); i++)
+        if (atoi(PQgetvalue(columns, i, 0)) == status_id)
+            cJSON_AddStringToObject(o, "status_name", PQgetvalue(columns, i, 1));
+}
+
 static cJSON *tool_create_ticket(McpContext *ctx, cJSON *id, cJSON *params) {
     int project_id, status_id;
     const char *title = param_str(params, "title");
@@ -453,13 +483,18 @@ static cJSON *tool_create_ticket(McpContext *ctx, cJSON *id, cJSON *params) {
         err = cycle_check(ctx, id, &new_id, 1);
         if (err) return err;
     }
-    if (!db_commit_transaction(ctx->db))
+    PGresult *columns = load_columns(ctx->db, project_id);
+    if (!columns) return tx_db_fail(ctx, id, NULL, "Failed to read the project's columns");
+    if (!db_commit_transaction(ctx->db)) {
+        PQclear(columns);
         return tx_fail(ctx, id, "Failed to commit transaction");
+    }
 
     cJSON *r = cJSON_CreateObject();
     cJSON_AddNumberToObject(r, "id", new_id);
     cJSON_AddNumberToObject(r, "project_id", project_id);
-    cJSON_AddNumberToObject(r, "status_id", status_id);
+    add_column(r, status_id, columns);
+    PQclear(columns);
     cJSON_AddStringToObject(r, "title", title);
     if (param_bool(params, "verbose", false)) {
         cJSON_AddStringToObject(r, "type", type_val ? type_val : "ticket");
@@ -578,18 +613,67 @@ static cJSON *tool_create_tickets(McpContext *ctx, cJSON *id, cJSON *params) {
     }
     cJSON *cyc = cycle_check(ctx, id, item_id, n);
     if (cyc) return cyc;
-    if (!db_commit_transaction(ctx->db))
+    PGresult *columns = load_columns(ctx->db, project_id);
+    if (!columns) return tx_db_fail(ctx, id, NULL, "Failed to read the project's columns");
+    if (!db_commit_transaction(ctx->db)) {
+        PQclear(columns);
         return tx_fail(ctx, id, "Failed to commit transaction");
+    }
 
     cJSON *arr = cJSON_CreateArray();
     for (int i = 0; i < n; i++) {
         cJSON *o = cJSON_CreateObject();
         if (item_ref[i]) cJSON_AddStringToObject(o, "ref", item_ref[i]);
         cJSON_AddNumberToObject(o, "id", item_id[i]);
-        cJSON_AddNumberToObject(o, "status_id", status[i]);
+        add_column(o, status[i], columns);
         cJSON_AddItemToArray(arr, o);
     }
+    PQclear(columns);
     return mcp_tool_ok(id, arr);
+}
+
+/* Writes the ids as an array literal ("{1,2}"). NULL if every item is a whole
+ * number, otherwise what is wrong. */
+static const char *ids_literal(const cJSON *ids, char *buf, size_t size) {
+    int n = cJSON_GetArraySize(ids);
+    if (!cJSON_IsArray(ids) || n == 0) return "ids must be a non-empty array of ticket IDs";
+    if (n > MAX_LISTED_IDS) return "Too many ids: at most 100 per call";
+    size_t pos = 0;
+    const cJSON *item;
+    cJSON_ArrayForEach(item, ids) {
+        if (!cJSON_IsNumber(item) || item->valuedouble != item->valueint)
+            return "ids must contain whole numbers only";
+        pos += snprintf(buf + pos, size - pos, "%c%d", pos ? ',' : '{', item->valueint);
+    }
+    snprintf(buf + pos, size - pos, "}");
+    return NULL;
+}
+
+static bool is_listed(const cJSON *rows, int ticket_id) {
+    const cJSON *row;
+    cJSON_ArrayForEach(row, rows)
+        if (cJSON_GetObjectItemCaseSensitive(row, "id")->valueint == ticket_id) return true;
+    return false;
+}
+
+/* Consumes rows. */
+static cJSON *listed_tickets(cJSON *id, cJSON *rows, const cJSON *ids, bool descriptions_left_out) {
+    char missing[MAX_LISTED_IDS * 13 + 1] = "";
+    size_t pos = 0;
+    const cJSON *wanted;
+    cJSON_ArrayForEach(wanted, ids)
+        if (!is_listed(rows, wanted->valueint))
+            pos += snprintf(missing + pos, sizeof(missing) - pos, "%s%d", pos ? ", " : "",
+                            wanted->valueint);
+    if (!pos && !descriptions_left_out) return mcp_tool_ok(id, rows);
+
+    char note[sizeof(missing) + 300];
+    snprintf(note, sizeof(note), "%s%s%s",
+             descriptions_left_out ? "Descriptions are left out (description_chars says how long "
+                                     "each is). Pass summary:false to get them.\n" : "",
+             pos ? "Not in this list (unknown, in another project or filtered out): " : "",
+             missing);
+    return mcp_tool_ok_with_note(id, rows, note);
 }
 
 static cJSON *tool_list_tickets(McpContext *ctx, cJSON *id, cJSON *params) {
@@ -605,7 +689,14 @@ static cJSON *tool_list_tickets(McpContext *ctx, cJSON *id, cJSON *params) {
     param_num(params, "offset", &offset);
     const char *type_filter = param_str(params, "type");
     const char *assignee_filter = param_str(params, "assignee");
-    bool summary = param_bool(params, "summary", false);
+    bool summary = param_bool(params, "summary", true);
+    bool summary_by_default = !opt(params, "summary");
+    cJSON *ids = opt(params, "ids");
+    char ids_filter[MAX_LISTED_IDS * 12 + 2];
+    if (ids) {
+        const char *wrong = ids_literal(ids, ids_filter, sizeof(ids_filter));
+        if (wrong) return mcp_tool_err(id, wrong);
+    }
     bool workable = param_bool(params, "workable", false);
 
     if (workable) {
@@ -628,9 +719,11 @@ static cJSON *tool_list_tickets(McpContext *ctx, cJSON *id, cJSON *params) {
     }
 
     Ticket **tickets = ticket_list_filtered(ctx->db, project_id, status_id, type_filter,
-                                            assignee_filter, workable, limit, offset);
+                                            assignee_filter, workable, ids ? ids_filter : NULL,
+                                            limit, offset);
     cJSON *arr = cJSON_CreateArray();
-    if (!tickets) return mcp_tool_ok(id, arr);
+    if (!tickets) return listed_tickets(id, arr, ids, false);
+    bool descriptions_left_out = false;
 
     /* open_tasks per ticket, one query for the whole project (workable mode) */
     cJSON *open_tasks = NULL;
@@ -663,8 +756,12 @@ static cJSON *tool_list_tickets(McpContext *ctx, cJSON *id, cJSON *params) {
         }
         cJSON_AddStringToObject(o, "type", tickets[i]->type ? tickets[i]->type : "ticket");
         cJSON_AddStringToObject(o, "title", tickets[i]->title);
-        if (!summary && tickets[i]->description)
+        if (tickets[i]->description && summary) {
+            cJSON_AddNumberToObject(o, "description_chars", utf8_length(tickets[i]->description));
+            descriptions_left_out = summary_by_default;
+        } else if (tickets[i]->description) {
             cJSON_AddStringToObject(o, "description", tickets[i]->description);
+        }
         if (tickets[i]->assignee)
             cJSON_AddStringToObject(o, "assignee", tickets[i]->assignee);
         if (tickets[i]->effort_estimate)
@@ -681,7 +778,7 @@ static cJSON *tool_list_tickets(McpContext *ctx, cJSON *id, cJSON *params) {
     }
     cJSON_Delete(open_tasks);
     ticket_free_array(tickets);
-    return mcp_tool_ok(id, arr);
+    return listed_tickets(id, arr, ids, descriptions_left_out);
 }
 
 /* Full-text ticket search (#905, #973). Lean rows by default; full:true adds
@@ -837,6 +934,7 @@ static cJSON *tool_get_ticket_detailed(McpContext *ctx, cJSON *id, cJSON *params
 
     /* include_role_instruction defaults to true; pass false to suppress it */
     bool include_ari = param_bool(params, "include_role_instruction", true);
+    bool include_description = param_bool(params, "include_description", true);
 
     TicketDetailed *d = ticket_get_detailed(ctx->db, ticket_id);
     if (!d) return mcp_tool_err(id, "Ticket not found");
@@ -852,8 +950,10 @@ static cJSON *tool_get_ticket_detailed(McpContext *ctx, cJSON *id, cJSON *params
         cJSON_AddStringToObject(ticket_j, "agent_role_instruction",
                                 d->ticket->agent_role_instruction);
     cJSON_AddStringToObject(ticket_j, "title", d->ticket->title);
-    if (d->ticket->description)
+    if (d->ticket->description && include_description)
         cJSON_AddStringToObject(ticket_j, "description", d->ticket->description);
+    else if (d->ticket->description)
+        cJSON_AddNumberToObject(ticket_j, "description_chars", utf8_length(d->ticket->description));
     if (d->ticket->assignee)
         cJSON_AddStringToObject(ticket_j, "assignee", d->ticket->assignee);
     if (d->ticket->model)
@@ -880,12 +980,11 @@ static cJSON *tool_get_ticket_detailed(McpContext *ctx, cJSON *id, cJSON *params
         }
     }
 
-    int comments_total = 0, comments_limit = 0;
+    int comments_total = 0, comments_limit = DEFAULT_COMMENTS;
     while (d->comments && d->comments[comments_total]) comments_total++;
-    bool comments_limited = param_num(params, "comments_limit", &comments_limit);
+    bool limit_given = param_num(params, "comments_limit", &comments_limit);
     if (comments_limit < 0) comments_limit = 0;
-    int comments_from = (comments_limited && comments_total > comments_limit)
-                        ? comments_total - comments_limit : 0;
+    int comments_from = comments_total > comments_limit ? comments_total - comments_limit : 0;
 
     cJSON *comments_arr = cJSON_CreateArray();
     if (d->comments) {
@@ -1011,8 +1110,15 @@ static cJSON *tool_get_ticket_detailed(McpContext *ctx, cJSON *id, cJSON *params
     cJSON_AddItemToObject(r, "tasks", tasks_arr);
     cJSON_AddItemToObject(r, "relations", relations_arr);
     cJSON_AddItemToObject(r, "comments", comments_arr);
-    if (comments_from > 0 || (comments_limited && comments_limit == 0))
+    if (comments_from > 0 || comments_limit == 0)
         cJSON_AddNumberToObject(r, "comments_total", comments_total);
+    if (comments_from > 0 && !limit_given) {
+        char hint[200];
+        snprintf(hint, sizeof(hint), "%d older comments are left out. Before you work on this ticket, "
+                 "read them with comments_limit:%d or kabai_list_comments.",
+                 comments_from, comments_total);
+        cJSON_AddStringToObject(r, "comments_hint", hint);
+    }
     cJSON_AddItemToObject(r, "linked_notes", notes_arr);
     cJSON_AddItemToObject(r, "attachments", attachments_arr);
 
@@ -1677,8 +1783,12 @@ static cJSON *tool_add_comment(McpContext *ctx, cJSON *id, cJSON *params) {
     cJSON *r = cJSON_CreateObject();
     cJSON_AddNumberToObject(r, "id", c->id);
     cJSON_AddNumberToObject(r, "ticket_id", c->ticket_id);
-    cJSON_AddStringToObject(r, "author", c->author);
-    cJSON_AddStringToObject(r, "text", c->comment_text);
+    if (param_bool(params, "verbose", false)) {
+        cJSON_AddStringToObject(r, "author", c->author);
+        cJSON_AddStringToObject(r, "text", c->comment_text);
+    } else {
+        cJSON_AddNumberToObject(r, "chars", utf8_length(c->comment_text));
+    }
     if (c->created_at) cJSON_AddStringToObject(r, "created_at", c->created_at);
     comment_free(c);
     return mcp_tool_ok(id, r);
@@ -2214,7 +2324,7 @@ void kanban_register_tools(McpRegistry *r) {
         "Use type='epic' for high-level goals that group child tickets. "
         "tasks, parent_id, blocks and blocked_by are created in the same transaction: if any "
         "value is invalid nothing is created and the error names the value. "
-        "Changed: the response is slim - {id, project_id, status_id, title} - and no longer echoes "
+        "The response is slim - {id, project_id, status_id, status_name, title} - without "
         "the description; pass verbose=true for the full echo. "
         "For many tickets at once use kabai_create_tickets.",
         s, tool_create_ticket);
@@ -2232,7 +2342,7 @@ void kanban_register_tools(McpRegistry *r) {
         "Create up to 50 tickets (with tasks and relations) in one atomic call. Local references "
         "(ref / \"$ref\") let items link each other and mention each other's #id before the ids exist. "
         "Any invalid item, unknown or duplicate ref, or failed relation creates nothing; the error names "
-        "the item index and ref. Returns [{ref, id, status_id}] in item order. Archived projects are refused.",
+        "the item index and ref. Returns [{ref, id, status_id, status_name}] in item order. Archived projects are refused.",
         s, tool_create_tickets);
 
     s = schema_new();
@@ -2248,11 +2358,14 @@ void kanban_register_tools(McpRegistry *r) {
         "human_intervention/human_answered; without status_id only columns with an agent_role_instruction). "
         "Adds open_tasks per ticket. Works with project_id of an archived project like any explicit project.", false);
     schema_bool(s, "summary",
-        "If true, omit description fields — returns only id/status_id/title/assignee/timestamps. "
-        "Use for an overview when descriptions are not needed.", false);
+        "Default true: description_chars instead of the description. "
+        "Pass false to get the full descriptions.", false);
+    schema_num_array(s, "ids",
+        "Only these ticket IDs, at most 100 (optional; combines with the other filters). "
+        "IDs that are not in the list are named after it.", false);
     mcp_registry_add(r, "kabai_list_tickets",
         "List tickets in a project. Supports status, type and assignee filters, workable:true (pickup-ready tickets), pagination (limit/offset), "
-        "and summary mode (omits description). Use summary:true + status_id for cheap overview calls.",
+        "and ids (look up certain tickets in one call). Changed: descriptions are left out unless you pass summary:false.",
         s, tool_list_tickets);
 
     s = schema_new();
@@ -2289,17 +2402,21 @@ void kanban_register_tools(McpRegistry *r) {
         "Pass false after the first call to avoid repeating the same instruction for tickets in the same column.",
         false);
     schema_num(s, "comments_limit",
-        "Return only the newest N work-log comments (optional, default: all; 0 returns none). "
-        "When comments are left out, the answer carries comments_total; read them via "
-        "kabai_list_comments.", false);
+        "Return only the newest N work-log comments (optional, default 3; 0 returns none). "
+        "When comments are left out, the answer carries comments_total; read them with a "
+        "higher limit or kabai_list_comments.", false);
+    schema_bool(s, "include_description",
+        "Include the description (default true). Pass false to read only tasks and the newest "
+        "comments, e.g. of several tickets in review; the answer then carries description_chars.", false);
     mcp_registry_add(r, "kabai_get_ticket_detailed",
-        "Get ticket with all tasks (acceptance criteria), work log, timestamps, "
+        "Get ticket with all tasks (acceptance criteria), the newest work-log comments, timestamps, "
         "linked knowledge-base notes (linked_notes — read them via kabai_docs_get_note "
         "before starting work), and attachments (image metadata incl. description — "
         "the alt-text for non-multimodal agents; fetch the actual image via "
         "kabai_get_attachment only when you need it, never automatically). Pass "
         "include_role_instruction:false on subsequent calls within the same session "
-        "to avoid redundant context.",
+        "to avoid redundant context. Changed: only the newest 3 comments are returned unless you "
+        "pass comments_limit; before working on a ticket read the older ones too.",
         s, tool_get_ticket_detailed);
 
     s = schema_new();
@@ -2433,9 +2550,11 @@ void kanban_register_tools(McpRegistry *r) {
     schema_num(s, "ticket_id", "Numeric ticket ID", true);
     schema_str(s, "author",    "Author identifier (e.g. 'claude-sonnet-4-6')", true);
     schema_str(s, "text",      "Comment / work log entry text", true);
+    schema_bool(s, "verbose",   "Echo author and text back (default false: slim response)", false);
     mcp_registry_add(r, "kabai_add_comment",
         "Add a work log entry or comment to a ticket. "
-        "Use this to document progress and hand-off notes.",
+        "Use this to document progress and hand-off notes. Changed: returns "
+        "{id, ticket_id, chars, created_at} without the text.",
         s, tool_add_comment);
 
     s = schema_new();

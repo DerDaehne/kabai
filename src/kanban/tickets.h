@@ -78,10 +78,11 @@ Ticket* ticket_get_by_id(DatabaseConnection *db, int ticket_id);
  * @param status_id Filter by status (0 = no filter)
  * @param assignee_filter Exact assignee (NULL/empty = no filter)
  * @param limit Max results (0 = no limit)
+ * @param ids_filter Only these tickets, as a PostgreSQL array literal such as "{1,2}" (NULL = all)
  * @param offset Results to skip (only used when limit > 0)
  * @return Array of Ticket* (NULL-terminated)
  */
-Ticket** ticket_list_filtered(DatabaseConnection *db, int project_id, int status_id, const char *type_filter, const char *assignee_filter, bool workable, int limit, int offset);
+Ticket** ticket_list_filtered(DatabaseConnection *db, int project_id, int status_id, const char *type_filter, const char *assignee_filter, bool workable, const char *ids_filter, int limit, int offset);
 
 /**
  * @brief Delete a ticket (cascades tasks, comments, documents)
